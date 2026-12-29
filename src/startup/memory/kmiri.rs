@@ -99,6 +99,15 @@ fn miri_start(argc: isize, argv: *const *const u8) -> isize {
         assert_eq!(old, frame);
         assert!(mapper.translate(alias).is_none());
         println!("Redox BSP mapping OK");
+        use crate::{cpu_set::LogicalCpuId, percpu::PercpuBlock};
+        let block = alloc
+            .allocate(FrameCount::new(
+                size_of::<PercpuBlock>().div_ceil(PAGE_SIZE),
+            ))
+            .unwrap();
+        let bsp = CurrentRmmArch::phys_to_virt(block).data() as *mut PercpuBlock;
+        bsp.write(PercpuBlock::init(LogicalCpuId::BSP));
+        crate::percpu::init_tlb_shootdown(LogicalCpuId::BSP, bsp);
         numa::init(&mut alloc);
         crate::memory::init_mm(&mut alloc);
         let used = crate::memory::used_frames();
@@ -116,6 +125,16 @@ fn miri_start(argc: isize, argv: *const *const u8) -> isize {
         );
         crate::memory::deallocate_frame(second);
         println!("Redox buddy reuse OK");
+        crate::allocator::init();
+        let mut data = alloc::vec![0u64; 1024];
+        data[1023] = 123;
+        assert_eq!(data[1023], 123);
+        drop(data);
+        println!("Redox heap OK");
+        let mut token = crate::sync::CleanLockToken::new();
+        crate::context::init(&mut token);
+        assert!(crate::context::try_current().is_some());
+        println!("Redox kmain context OK");
         kern_miri_power_off(0)
     }
 }
@@ -123,7 +142,9 @@ fn miri_start(argc: isize, argv: *const *const u8) -> isize {
 unsafe extern "Rust" {
     fn kern_miri_alloc_pages(base: usize, count: usize);
     fn kern_miri_dealloc_pages(base: usize, count: usize);
-    fn kern_miri_pool_born(ptr: *mut u8, size: usize, align: usize);
+    pub(crate) fn kern_miri_pool_born(ptr: *mut u8, size: usize, align: usize);
+    pub(crate) fn kern_miri_object_born(ptr: *mut u8, size: usize, align: usize) -> *mut u8;
+    pub(crate) fn kern_miri_object_died(ptr: *mut u8, size: usize, align: usize) -> *mut u8;
     fn kern_miri_pool_died(ptr: *mut u8, size: usize);
 }
 

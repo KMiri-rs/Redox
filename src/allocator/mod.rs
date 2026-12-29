@@ -34,6 +34,14 @@ unsafe fn map_heap(mapper: &mut KernelMapper<true>, offset: usize, size: usize) 
     }
 
     flush_all.flush();
+    #[cfg(all(miri, feature = "kmiri", not(test)))]
+    unsafe {
+        crate::startup::memory::kmiri::kern_miri_pool_born(
+            offset as *mut u8,
+            size,
+            crate::memory::PAGE_SIZE,
+        );
+    }
 }
 
 pub unsafe fn init() {

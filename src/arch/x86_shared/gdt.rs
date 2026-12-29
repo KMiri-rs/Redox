@@ -426,7 +426,14 @@ impl GdtEntry {
     }
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), miri, feature = "kmiri"))]
+impl PercpuBlock {
+    pub fn current() -> &'static Self {
+        crate::percpu::get_percpu_block(crate::cpu_set::LogicalCpuId::BSP).expect("missing BSP")
+    }
+}
+
+#[cfg(not(any(test, all(miri, feature = "kmiri"))))]
 impl PercpuBlock {
     pub fn current() -> &'static Self {
         unsafe { &*core::ptr::addr_of!((*pcr()).percpu) }
