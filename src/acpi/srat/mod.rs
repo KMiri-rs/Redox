@@ -2,14 +2,13 @@
 
 use core::slice;
 
-use hashbrown::HashMap;
 use rmm::{Arch, BumpAllocator, FrameAllocator};
 use spin::once::Once;
 
 use crate::{
-    acpi::{find_sdt, get_sdt_signature, rxsdt::Rxsdt, sdt::Sdt, srat, RXSDT_ENUM},
+    acpi::{rxsdt::Rxsdt, sdt::Sdt, RXSDT_ENUM},
     cpu_set::MAX_CPU_COUNT,
-    find_one_sdt, memory,
+    memory,
     numa::{self, NumaMemory},
 };
 
@@ -37,7 +36,7 @@ pub fn init<A: Arch>(
         .expect("Failed to allocate memory for storing NUMA info");
 
     let dom_node_map_ptr =
-        unsafe { crate::memory::RmmA::phys_to_virt(dom_node_map).data() as *mut u32 };
+        crate::memory::RmmA::phys_to_virt(dom_node_map).data() as *mut u32;
 
     // Occupies 512 bytes (1/8th of a page)
     let dom_node_map: &'static mut [u32] =
@@ -158,7 +157,7 @@ pub enum SratEntry {
 #[repr(C, packed)]
 #[derive(Clone, Copy, Debug)]
 /// For legacy xAPIC systems
-struct LegacyProcessorLocalAffinity {
+pub struct LegacyProcessorLocalAffinity {
     proximity_domain_low: u8,
     apic_id: u8,
     flags: u32,
@@ -169,7 +168,7 @@ struct LegacyProcessorLocalAffinity {
 
 #[repr(C, packed)]
 #[derive(Clone, Copy, Debug)]
-struct MemoryAffinity {
+pub struct MemoryAffinity {
     proximity_domain: u32,
     _reserved0: u16,
     base_address_low: u32,
@@ -183,7 +182,7 @@ struct MemoryAffinity {
 #[repr(C, packed)]
 #[derive(Clone, Copy, Debug)]
 /// For x2APIC systems
-struct ProcessorLocalAffinity {
+pub struct ProcessorLocalAffinity {
     proximity_domain: u32,
     x2apic_id: u32,
     flags: u32,
@@ -192,7 +191,7 @@ struct ProcessorLocalAffinity {
 
 #[repr(C, packed)]
 #[derive(Clone, Copy, Debug)]
-struct GiccAffinity {
+pub struct GiccAffinity {
     proximity_domain: u32,
     processor_uid: u32,
     flags: u32,

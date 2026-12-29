@@ -600,7 +600,7 @@ impl<T> FrameAllocated<T> {
 
     #[inline]
     fn as_ptr(&self) -> *mut T {
-        unsafe { RmmA::phys_to_virt(self.frame.base()).data() as *mut T }
+        RmmA::phys_to_virt(self.frame.base()).data() as *mut T
     }
 }
 
@@ -812,8 +812,6 @@ fn init_sections(mut allocator: &mut BumpAllocator<RmmA>) {
         }
     };
 
-    let mut iter = free_areas_iter().peekable();
-
     let mut sections_fill = |region: Option<MemoryArea>,
                              i: &mut usize, // out parameter
                              force: bool|
@@ -940,7 +938,7 @@ fn init_sections(mut allocator: &mut BumpAllocator<RmmA>) {
             let mut sections_fill_result = Some(region);
             let mut force = false;
 
-            while let Some(mut region) = sections_fill_result {
+            while let Some(region) = sections_fill_result {
                 sections_fill_result = sections_fill(Some(region), &mut i, force);
                 force = true;
             }
@@ -970,12 +968,12 @@ fn init_sections(mut allocator: &mut BumpAllocator<RmmA>) {
         }
     }
 
-    let mut append_page = |page: Frame,
-                           info: &'static PageInfo,
-                           order,
-                           first_pages: &mut [Option<(Frame, &'static PageInfo)>; 11],
-                           last_pages: &mut [Option<(Frame, &PageInfo)>; 11],
-                           allocator: &mut BumpAllocator<RmmA>| {
+    let append_page = |page: Frame,
+                       info: &'static PageInfo,
+                       order,
+                       first_pages: &mut [Option<(Frame, &'static PageInfo)>; 11],
+                       last_pages: &mut [Option<(Frame, &PageInfo)>; 11],
+                       allocator: &mut BumpAllocator<RmmA>| {
         let this_page = (page, info);
 
         if page.base() < allocator.abs_offset() {
@@ -1011,8 +1009,8 @@ fn init_sections(mut allocator: &mut BumpAllocator<RmmA>) {
         };
     }
 
-    let mut free_list_fill = |region: Option<MemoryArea>,
-                              allocator: &mut BumpAllocator<RmmA>|
+    let free_list_fill = |region: Option<MemoryArea>,
+                          allocator: &mut BumpAllocator<RmmA>|
      -> [Option<(Frame, &'static PageInfo)>; ORDER_COUNT as usize] {
         let mut first_pages: [Option<(Frame, &'static PageInfo)>; ORDER_COUNT as usize] =
             [None; ORDER_COUNT as usize];
@@ -1127,7 +1125,7 @@ fn init_sections(mut allocator: &mut BumpAllocator<RmmA>) {
                     .div_ceil(PAGE_SIZE),
             ))
             .expect("Failed to allocate free list page");
-        let va = unsafe { RmmA::phys_to_virt(free_list_page).data() as *mut FreeList };
+        let va = RmmA::phys_to_virt(free_list_page).data() as *mut FreeList;
         free_lists = unsafe { slice::from_raw_parts_mut(va, numa::number_of_memory_regions()) };
         for (i, region) in regions.enumerate() {
             let free_list = FreeList {
@@ -1145,7 +1143,7 @@ fn init_sections(mut allocator: &mut BumpAllocator<RmmA>) {
         let free_list_page = allocator
             .allocate(FrameCount::new(size_of::<FreeList>().div_ceil(PAGE_SIZE)))
             .expect("Failed to allocate free list page");
-        let va = unsafe { RmmA::phys_to_virt(free_list_page).data() as *mut FreeList };
+        let va = RmmA::phys_to_virt(free_list_page).data() as *mut FreeList;
         free_lists = unsafe { slice::from_raw_parts_mut(va, 1) };
         let free_list = FreeList {
             upper_limit: usize::MAX,
