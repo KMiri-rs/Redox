@@ -35,6 +35,7 @@ ARM
             filter=device::psci::tests::; count=1
         fi ;;
     integer) filter=common::int_like::test; count=1 ;;
+    rmm-areas) subject=(-p rmm --lib); filter=test_discontiguous_memory_area; count=1 ;;
     rmm-x86) subject=(-p rmm --lib); filter=x86_64::tests::is_canonical; count=1 ;;
     rmm-riscv) subject=(-p rmm --lib); filter=riscv64::; count=3 ;;
     sigabi) subject=(-p redox_syscall --lib); filter=sigabi::tests::singlethread_mask; count=1 ;;
@@ -42,7 +43,7 @@ ARM
     dtb) filter=dtb::tests::; count=9 ;;
     uart) filter=devices::uart_meson::; count=1 ;;
     scheduler) filter=context::switch::tests::test_work_stealing; count=1 ;;
-    *) echo "usage: $0 {integer|memory|dtb|uart|scheduler|topology|arm-dtb|psci|rmm-x86|rmm-riscv|sigabi|boot|user}" >&2; exit 2 ;;
+    *) echo "usage: $0 {integer|memory|dtb|uart|scheduler|topology|arm-dtb|psci|rmm-areas|rmm-x86|rmm-riscv|sigabi|boot|user}" >&2; exit 2 ;;
 esac
 export MIRIFLAGS="-Zkmiri-toml=$machine -Zmiri-permissive-provenance -Zmiri-tree-borrows -Zmiri-seed=0"
 if [[ -n ${filter:-} ]]; then
