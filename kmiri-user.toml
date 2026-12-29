@@ -33,4 +33,12 @@ nr = 0x20000006 # close
 args = ["3"]
 expect = "0"
 [[user.step]]
+nr = 0x101003da # openat_into2 with O_NONBLOCK packed into the length word
+args = ["0x4000000000000001", "0x1000", "0x40000", "0x30000", "4"]
+expect = "4"
+[[user.step]]
+nr = 0x20000006
+args = ["4"]
+expect = "0"
+[[user.step]]
 nr = 65535 # verify ENOSYS and end the test
