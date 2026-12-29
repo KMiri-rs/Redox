@@ -106,7 +106,7 @@ impl Context {
             }
 
             stack_top = stack_top.sub(size_of::<usize>());
-            stack_top.cast::<usize>().write(func as usize);
+            stack_top.cast::<extern "C" fn()>().write(func);
         }
 
         self.set_stack(stack_top as usize);
