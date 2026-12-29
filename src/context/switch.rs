@@ -1390,14 +1390,15 @@ mod tests {
 
     // FIXME: make this reusable to multiple tests
     #[cfg(test)]
-    pub fn setup_cpus(count: u32) -> alloc::vec::Vec<&'static mut PercpuBlock> {
+    pub fn setup_cpus(count: u32) -> alloc::vec::Vec<&'static PercpuBlock> {
         let mut cpus = alloc::vec::Vec::new();
 
         for i in 0..count {
-            let cpu = Box::leak(Box::new(PercpuBlock::init(LogicalCpuId::new(i))));
+            let cpu: &'static PercpuBlock =
+                Box::leak(Box::new(PercpuBlock::init(LogicalCpuId::new(i))));
 
             unsafe {
-                crate::percpu::init_tlb_shootdown(cpu.cpu_id, core::ptr::from_mut(cpu));
+                crate::percpu::init_tlb_shootdown(cpu.cpu_id, core::ptr::from_ref(cpu).cast_mut());
 
                 let idle_context = Arc::new(ContextLock::new(Context::new(None).unwrap()));
                 cpu.switch_internals.set_idle_context(idle_context);
@@ -1477,7 +1478,7 @@ mod tests {
                 },
             );
         }
-        fn check_and_reset_steal(cpu0: &mut PercpuBlock) {
+        fn check_and_reset_steal(cpu0: & PercpuBlock) {
             assert_eq!(
                 cpu0.switch_internals.steal_counter.load(Ordering::Relaxed),
                 1
