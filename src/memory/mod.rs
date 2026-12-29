@@ -1481,10 +1481,12 @@ pub fn init_frame(init_rc: RefCount, must_be_zero: bool) -> Result<Frame, PfErro
             new_frame
         )
     });
-    debug_assert_eq!(page_info.refcount(), Some(RefCount::One));
+    // mark_used reserves the frame before init_frame publishes its first owner.
+    debug_assert_eq!(page_info.refcount.load(Ordering::Relaxed), RC_USED_NOT_FREE);
     page_info
         .refcount
         .store(init_rc.to_raw(), Ordering::Relaxed);
+    debug_assert_eq!(page_info.refcount(), Some(init_rc));
 
     Ok(new_frame)
 }
