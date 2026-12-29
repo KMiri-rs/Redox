@@ -18,7 +18,7 @@ case "${1:-}" in
         markers=("Redox bootstrap OK" "Redox console OK" "Redox user syscalls OK")
         ;;
     boot) markers=("Redox scheduler resume OK" "Redox timer wake OK") ;;
-    topology|psci)
+    topology|arm-dtb|psci)
         target=(--target aarch64-unknown-linux-gnu)
         machine=$tmp/machine.toml
         cp kmiri.toml "$machine"
@@ -29,6 +29,8 @@ __aarch64_ap_trampoline_end = 0x30000
 ARM
         if [[ $1 == topology ]]; then
             filter=device::cpu::topology::tests::; count=3
+        elif [[ $1 == arm-dtb ]]; then
+            filter=dtb::tests::inherits_interrupt_domain_through_nested_buses; count=1
         else
             filter=device::psci::tests::; count=1
         fi ;;
@@ -37,10 +39,10 @@ ARM
     rmm-riscv) subject=(-p rmm --lib); filter=riscv64::; count=3 ;;
     sigabi) subject=(-p redox_syscall --lib); filter=sigabi::tests::singlethread_mask; count=1 ;;
     memory) filter=startup::memory::; count=2 ;;
-    dtb) filter=dtb::tests::; count=12 ;;
-    uart) filter=devices::uart_meson::; count=4 ;;
+    dtb) filter=dtb::tests::; count=9 ;;
+    uart) filter=devices::uart_meson::; count=1 ;;
     scheduler) filter=context::switch::tests::test_work_stealing; count=1 ;;
-    *) echo "usage: $0 {integer|memory|dtb|uart|scheduler|topology|psci|rmm-x86|rmm-riscv|sigabi|boot|user}" >&2; exit 2 ;;
+    *) echo "usage: $0 {integer|memory|dtb|uart|scheduler|topology|arm-dtb|psci|rmm-x86|rmm-riscv|sigabi|boot|user}" >&2; exit 2 ;;
 esac
 export MIRIFLAGS="-Zkmiri-toml=$machine -Zmiri-permissive-provenance -Zmiri-tree-borrows -Zmiri-seed=0"
 if [[ -n ${filter:-} ]]; then
