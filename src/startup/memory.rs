@@ -526,6 +526,23 @@ pub unsafe fn init(
     low_limit: Option<usize>,
     high_limit: Option<usize>,
 ) -> BumpAllocator<CurrentRmmArch> {
+    unsafe {
+        let mut bump_allocator = prepare_allocator(args, low_limit, high_limit);
+        map_memory(crate::memory::areas(), &mut bump_allocator);
+
+        // Create the physical memory map
+        let offset = bump_allocator.offset();
+        info!("Permanently used: {} KB", offset.div_ceil(KILOBYTE));
+        bump_allocator
+    }
+}
+
+// Called once on the bootstrap CPU, before installing new mappings.
+unsafe fn prepare_allocator(
+    args: &KernelArgs,
+    low_limit: Option<usize>,
+    high_limit: Option<usize>,
+) -> BumpAllocator<CurrentRmmArch> {
     register_memory_from_kernel_args(args);
 
     unsafe {
@@ -565,14 +582,7 @@ pub unsafe fn init(
         info!("Memory: {} MB", size.div_ceil(MEGABYTE));
 
         // Create a basic allocator for the first pages
-        let mut bump_allocator = BumpAllocator::<CurrentRmmArch>::new(areas, 0);
-
-        map_memory(areas, &mut bump_allocator);
-
-        // Create the physical memory map
-        let offset = bump_allocator.offset();
-        info!("Permanently used: {} KB", offset.div_ceil(KILOBYTE));
-        bump_allocator
+        BumpAllocator::<CurrentRmmArch>::new(areas, 0)
     }
 }
 
@@ -615,3 +625,6 @@ mod tests {
         assert_eq!(map.size, 2);
     }
 }
+
+#[cfg(all(miri, feature = "kmiri", not(test)))]
+pub(crate) mod kmiri;

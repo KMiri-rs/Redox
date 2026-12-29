@@ -29,6 +29,9 @@ use crate::{
 #[cfg(not(test))]
 #[panic_handler]
 fn panic_handler(info: &PanicInfo) -> ! {
+    #[cfg(all(miri, feature = "kmiri"))]
+    crate::startup::memory::kmiri::fail(info);
+    #[cfg(not(all(miri, feature = "kmiri")))]
     panic_handler_inner(info)
 }
 

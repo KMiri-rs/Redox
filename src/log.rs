@@ -61,6 +61,9 @@ impl<'a> Writer<'a> {
             display.write(buf);
         }
 
+        #[cfg(all(miri, feature = "kmiri", not(test)))]
+        crate::startup::memory::kmiri::console(buf);
+        #[cfg(not(all(miri, feature = "kmiri", not(test))))]
         self.arch.write(buf);
     }
 }

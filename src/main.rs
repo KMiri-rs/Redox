@@ -124,7 +124,7 @@ fn publish_cpu(cpu_id: crate::cpu_set::LogicalCpuId) -> bool {
         .is_ok()
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, all(miri, feature = "kmiri"))))]
 macro_rules! linker_offsets(
     ($($name:ident),*) => {
         $(
@@ -141,7 +141,7 @@ macro_rules! linker_offsets(
     }
 );
 
-#[cfg(test)]
+#[cfg(any(test, all(miri, feature = "kmiri")))]
 macro_rules! linker_offsets(
     ($($name:ident),*) => {
         $(

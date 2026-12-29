@@ -59,6 +59,15 @@ unsafe impl<A: Arch> FrameAllocator for BumpAllocator<A> {
 
                 break area.base.add(off);
             };
+            #[cfg(all(miri, feature = "kmiri"))]
+            {
+                unsafe extern "Rust" {
+                    fn kern_miri_alloc_pages(base: usize, count: usize);
+                    fn kern_miri_pool_born(ptr: *mut u8, size: usize, align: usize);
+                }
+                kern_miri_alloc_pages(block.data(), count.data());
+                kern_miri_pool_born(A::phys_to_virt(block).data() as *mut u8, req_size, A::PAGE_SIZE);
+            }
             A::write_bytes(A::phys_to_virt(block), 0, req_size);
             Some(block)
         }

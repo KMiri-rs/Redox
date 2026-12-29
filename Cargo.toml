@@ -75,6 +75,7 @@ x86 = { version = "0.47.0", default-features = false }
 sbi-rt = "0.0.3"
 
 [features]
+kmiri = ["rmm/kmiri"]
 default = [
   "acpi",
   #"debugger",

@@ -1,0 +1,81 @@
+//! Single BSP boot probe using KMiri v1 boot information.
+use super::*;
+use core::sync::atomic::{AtomicPtr, Ordering};
+use rmm::{FrameAllocator, FrameCount};
+
+static TX: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
+
+unsafe extern "Rust" {
+    fn kern_miri_power_off(code: u32) -> !;
+}
+
+pub(crate) fn console(bytes: &[u8]) {
+    let tx = TX.load(Ordering::Acquire);
+    if !tx.is_null() {
+        for byte in bytes {
+            unsafe { tx.write_volatile(*byte) };
+        }
+    }
+}
+
+pub(crate) fn fail(info: &core::panic::PanicInfo<'_>) -> ! {
+    println!("Redox panic: {info}");
+    unsafe { kern_miri_power_off(2) }
+}
+
+#[unsafe(no_mangle)]
+fn miri_start(argc: isize, argv: *const *const u8) -> isize {
+    // KMiri owns the immutable boot table and memory descriptors for this run.
+    unsafe {
+        let table = (*argv.offset(argc + 1)).cast::<usize>();
+        assert_eq!(table.read(), 1);
+        assert!(table.add(1).read() >= 14 * size_of::<usize>());
+        TX.store(table.add(12).cast::<*mut u8>().read(), Ordering::Release);
+        assert_eq!(table.add(2).read(), 1);
+        let count = table.add(5).read();
+        assert!((1..512).contains(&count));
+        let map = slice::from_raw_parts(table.add(4).cast::<*const [usize; 3]>().read(), count);
+        let mut entries = [BootloaderMemoryEntry {
+            base: 0,
+            size: 0,
+            kind: Null,
+        }; 512];
+        for (entry, &[base, size, kind]) in entries.iter_mut().zip(map) {
+            base.checked_add(size).expect("invalid memory range");
+            *entry = BootloaderMemoryEntry {
+                base: base as u64,
+                size: size as u64,
+                kind: match kind {
+                    1 => BootloaderMemoryKind::Free,
+                    2 => BootloaderMemoryKind::Reserved,
+                    _ => panic!("unknown KMiri memory kind"),
+                },
+            };
+        }
+        // Default KMiri image with the default CPU-local region.
+        let args = KernelArgs {
+            kernel_base: 0,
+            kernel_size: 0x100_0000,
+            stack_base: 0,
+            stack_size: 0,
+            env_base: 0,
+            env_size: 0,
+            hwdesc_base: 0,
+            hwdesc_size: 0,
+            areas_base: entries.as_ptr() as u64,
+            areas_size: size_of_val(&entries[..count]) as u64,
+            bootstrap_base: table.add(10).read() as u64,
+            bootstrap_size: table.add(11).read() as u64,
+        };
+        let mut alloc = prepare_allocator(&args, Some(0x100000), None);
+        let frame = alloc.allocate(FrameCount::new(1)).expect("no free frame");
+        assert!(frame.data() >= args.kernel_size as usize);
+        assert_eq!(frame.data() % PAGE_SIZE, 0);
+        let ptr = CurrentRmmArch::phys_to_virt(frame).data() as *mut usize;
+        assert_eq!(ptr.read_volatile(), 0);
+        ptr.write_volatile(0x524544);
+        assert_eq!(ptr.read_volatile(), 0x524544);
+        println!("Redox BSP frame OK {:#x}", frame.data());
+        kern_miri_power_off(0)
+    }
+}
