@@ -11,7 +11,7 @@ use crate::{
     },
     cpu_set::LogicalCpuId,
     cpu_stats::{self, CpuState},
-    percpu::{self, get_percpu_block, PercpuBlock},
+    percpu::{get_percpu_block, PercpuBlock},
     sync::{ArcRwLockWriteGuard, CleanLockToken, Mutex, L4},
 };
 use alloc::{
@@ -21,10 +21,9 @@ use alloc::{
 use core::{
     cell::{Cell, Ref, RefCell},
     cmp::Reverse,
-    hint, matches, mem,
+    matches, mem,
     option::Option::{None, Some},
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-    u64,
 };
 use smallvec::SmallVec;
 use spin::mutex::SpinMutex;
@@ -990,7 +989,7 @@ fn try_direct_switch_back(
     schedule_time: u128,
     token: &mut CleanLockToken,
 ) -> bool {
-    let (mut prev_guard, mut next_guard) = {
+    let (prev_guard, mut next_guard) = {
         let current = Ref::map(percpu.switch_internals.current_ctxt.borrow(), |c| {
             c.as_ref().expect("no current context")
         });
@@ -1254,7 +1253,14 @@ unsafe fn switch_to(
 
     unsafe {
         percpu.new_addrsp_guard.set(addr_space_guard);
+        #[cfg(not(all(miri, feature = "kmiri", not(test))))]
         arch::switch_to(prev_context, next_context);
+        #[cfg(all(miri, feature = "kmiri", not(test)))]
+        {
+            // Finish borrowing the context before the destination releases both guards.
+            let id = arch::prepare_switch(next_context);
+            crate::startup::memory::kmiri::schedule::resume(id);
+        }
     }
 }
 

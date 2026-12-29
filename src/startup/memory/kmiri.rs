@@ -131,11 +131,7 @@ fn miri_start(argc: isize, argv: *const *const u8) -> isize {
         assert_eq!(data[1023], 123);
         drop(data);
         println!("Redox heap OK");
-        let mut token = crate::sync::CleanLockToken::new();
-        crate::context::init(&mut token);
-        assert!(crate::context::try_current().is_some());
-        println!("Redox kmain context OK");
-        kern_miri_power_off(0)
+        schedule::run()
     }
 }
 
@@ -163,3 +159,5 @@ pub(crate) unsafe fn frames(base: PhysicalAddress, order: u32, allocated: bool) 
         }
     }
 }
+
+pub(crate) mod schedule;

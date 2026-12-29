@@ -1,11 +1,11 @@
-use core::{
-    ptr::{addr_of, addr_of_mut},
-    sync::atomic::AtomicBool,
-};
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
+use core::ptr::{addr_of, addr_of_mut};
+use core::sync::atomic::AtomicBool;
 
 use crate::syscall::FloatRegisters;
 
 use crate::{arch::interrupt::InterruptStack, context::context::Kstack, memory::RmmA};
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
 use core::mem::offset_of;
 use rmm::{Arch, VirtualAddress};
 use spin::Once;
@@ -29,6 +29,7 @@ pub const KFX_ALIGN: usize = 64;
 // TODO: stack guarding?
 
 #[repr(C)]
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
 struct InFxsaveAvailable {
     /// RBX register
     rbx: usize,
@@ -49,6 +50,8 @@ struct InFxsaveAvailable {
 pub struct Context {
     /// Stack pointer
     pub(crate) rsp: usize,
+    #[cfg(all(miri, feature = "kmiri", not(test)))]
+    machine_id: Option<usize>,
     /// FSBASE.
     ///
     /// NOTE: Same fsgsbase behavior as with gsbase.
@@ -66,6 +69,8 @@ impl Context {
     pub fn new() -> Context {
         Context {
             rsp: 0,
+            #[cfg(all(miri, feature = "kmiri", not(test)))]
+            machine_id: None,
             fsbase: 0,
             gsbase: 0,
             userspace_io_allowed: false,
@@ -110,6 +115,13 @@ impl Context {
         }
 
         self.set_stack(stack_top as usize);
+        #[cfg(all(miri, feature = "kmiri", not(test)))]
+        {
+            assert!(!userspace_allowed, "KMiri user return is not connected");
+            self.machine_id = Some(unsafe {
+                crate::startup::memory::kmiri::schedule::create(self.rsp, stack.len() - size_of::<usize>())
+            });
+        }
     }
 }
 impl super::Context {
@@ -231,6 +243,16 @@ pub unsafe fn empty_cr3() -> rmm::PhysicalAddress {
     }
 }
 
+#[cfg(all(miri, feature = "kmiri", not(test)))]
+pub fn prepare_switch(next: &super::Context) -> usize {
+    crate::percpu::PercpuBlock::current().new_addrsp_tmp.set(next.addr_space.clone());
+    next.arch.machine_id.unwrap_or_else(|| {
+        assert!(next.kstack.is_none());
+        crate::startup::memory::kmiri::schedule::idle()
+    })
+}
+
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
 /// Switch to the next context by restoring its stack and registers
 pub unsafe fn switch_to(prev: &mut super::Context, next: &mut super::Context) {
     unsafe {
@@ -400,6 +422,7 @@ pub unsafe fn switch_to(prev: &mut super::Context, next: &mut super::Context) {
 
 // Check disassembly!
 #[unsafe(naked)]
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
 unsafe extern "sysv64" fn switch_to_inner(
     _prev: &mut Context,
     _next: &mut Context,

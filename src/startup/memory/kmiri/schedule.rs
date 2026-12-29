@@ -1,0 +1,121 @@
+//! Exercise the Redox run queue with a kernel task and the BSP idle context.
+use crate::{
+    context::{self, Status},
+    sync::CleanLockToken,
+};
+use core::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use rmm::Arch;
+
+static TICKS: AtomicUsize = AtomicUsize::new(0);
+static STEP: AtomicUsize = AtomicUsize::new(0);
+static IDLE: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+unsafe extern "Rust" {
+    fn kern_miri_context_create(entry: fn(usize), arg: usize, end: usize, size: usize) -> usize;
+    fn kern_miri_context_switch(id: usize);
+    fn kern_miri_irq_disable();
+    fn kern_miri_irq_is_enabled() -> bool;
+    fn kern_miri_timer_set(deadline: u64);
+    fn kern_miri_time_now() -> u64;
+    fn kern_miri_register_irq_entry(handler: fn(u32, u32));
+    fn kern_miri_wait_for_interrupt(enable: bool);
+}
+
+pub(crate) fn idle() -> usize {
+    IDLE.load(SeqCst)
+}
+
+pub(super) unsafe fn run() -> ! {
+    unsafe {
+        kern_miri_irq_disable();
+        let stack = crate::memory::allocate_p2frame(4, true).unwrap();
+        let end = crate::memory::RmmA::phys_to_virt(stack.base()).data()
+            + (crate::memory::PAGE_SIZE << 4);
+        let id = kern_miri_context_create(main, 0, end, crate::memory::PAGE_SIZE << 4);
+        IDLE.store(id, SeqCst);
+        kern_miri_context_switch(id);
+        panic!("boot context resumed")
+    }
+}
+
+fn main(_: usize) {
+    let mut token = unsafe { CleanLockToken::new() };
+    context::init(&mut token);
+    assert!(context::try_current().is_some());
+    println!("Redox kmain context OK");
+    let task = context::spawn(false, None, worker, &mut token).unwrap();
+    task.write(token.token()).status = Status::Runnable;
+    context::wakeup_context(&task, None, &mut token.downgrade());
+    context::switch(&mut token);
+    assert_eq!(STEP.load(SeqCst), 1);
+    assert!(context::unblock_context(&task, &mut token.downgrade()));
+    context::switch(&mut token);
+    assert_eq!(STEP.load(SeqCst), 2);
+    println!("Redox scheduler resume OK");
+    // The worker put itself on the Redox timer queue before yielding.
+    let deadline = task.read(token.token()).wake.unwrap();
+    unsafe {
+        kern_miri_register_irq_entry(timer);
+        kern_miri_timer_set(deadline.try_into().unwrap());
+        kern_miri_wait_for_interrupt(false);
+        assert_eq!(TICKS.load(SeqCst), 0);
+        assert_eq!(STEP.load(SeqCst), 2);
+        kern_miri_wait_for_interrupt(true);
+        kern_miri_irq_disable();
+        assert_eq!(TICKS.load(SeqCst), 1);
+        assert!(u128::from(kern_miri_time_now()) >= deadline);
+    }
+    context::switch(&mut token);
+    assert_eq!(STEP.load(SeqCst), 3);
+    println!("Redox timer wake OK");
+    unsafe { super::kern_miri_power_off(0) }
+}
+
+extern "C" fn worker() {
+    let mut token = unsafe { CleanLockToken::new() };
+    for step in 1..=3 {
+        assert_eq!(STEP.swap(step, SeqCst), step - 1);
+        let now = crate::time::monotonic(&mut token);
+        {
+            let current = context::current();
+            let mut guard = current.write(token.token());
+            assert!(guard.wake.is_none());
+            assert!(guard.block("KMiri test"));
+            if step == 2 {
+                guard.wake = Some(now + 100_000_000);
+            }
+        }
+        context::switch(&mut token);
+    }
+    panic!("worker resumed without wakeup")
+}
+
+pub(crate) unsafe fn create(sp: usize, size: usize) -> usize {
+    unsafe { kern_miri_context_create(start, sp, sp, size) }
+}
+
+fn start(sp: usize) {
+    unsafe {
+        let entry = (sp as *const extern "C" fn()).read();
+        context::switch_finish_hook();
+        entry();
+        panic!("kernel thread returned")
+    }
+}
+
+pub(crate) unsafe fn resume(id: usize) {
+    unsafe {
+        kern_miri_context_switch(id);
+        context::switch_finish_hook();
+    }
+}
+
+fn timer(kind: u32, _: u32) {
+    assert_eq!(kind, 0);
+    unsafe {
+        assert!(!kern_miri_irq_is_enabled());
+        kern_miri_timer_set(u64::MAX);
+        TICKS.fetch_add(1, SeqCst);
+        context::switch::tick(&mut CleanLockToken::new());
+    }
+}
