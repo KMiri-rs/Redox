@@ -100,7 +100,9 @@ impl Arch for X8664Arch {
     }
 }
 
-pub use super::x86_shared::*;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub use super::x86_shared::init_pat;
+use super::x86_shared::{PAT_UC_, PAT_WC};
 
 const _: () = {
     assert!(X8664Arch::PAGE_SIZE == 4096);
