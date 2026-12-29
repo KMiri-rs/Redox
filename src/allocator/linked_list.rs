@@ -26,7 +26,7 @@ unsafe impl GlobalAlloc for Allocator {
                     Ok(ptr) => {
                         let ptr = ptr.as_ptr();
                         #[cfg(all(miri, feature = "kmiri", not(test)))]
-                        let ptr = crate::startup::memory::kmiri::kern_miri_object_born(
+                        let ptr = crate::startup::memory::kmiri::object_born(
                             ptr,
                             layout.size(),
                             layout.align(),
@@ -51,7 +51,7 @@ unsafe impl GlobalAlloc for Allocator {
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         unsafe {
             #[cfg(all(miri, feature = "kmiri", not(test)))]
-            let ptr = crate::startup::memory::kmiri::kern_miri_object_died(
+            let ptr = crate::startup::memory::kmiri::object_died(
                 ptr,
                 layout.size(),
                 layout.align(),

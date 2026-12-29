@@ -7,6 +7,8 @@ pub use crate::{allocator::*, arch::*, page::*};
 
 mod allocator;
 mod arch;
+#[cfg(all(miri, feature = "kmiri"))]
+mod kmiri;
 mod page;
 
 pub const KILOBYTE: usize = 1024;

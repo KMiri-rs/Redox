@@ -3,10 +3,7 @@ use crate::sync::CleanLockToken;
 
 #[cfg(all(miri, feature = "kmiri", not(test)))]
 pub fn monotonic_absolute(_: &mut CleanLockToken) -> u128 {
-    unsafe extern "Rust" {
-        fn kern_miri_time_now() -> u64;
-    }
-    unsafe { kern_miri_time_now().into() }
+    crate::startup::memory::kmiri::time_now()
 }
 
 #[cfg(not(all(miri, feature = "kmiri", not(test))))]

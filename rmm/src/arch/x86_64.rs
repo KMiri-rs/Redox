@@ -72,27 +72,22 @@ impl Arch for X8664Arch {
 
     #[cfg(all(miri, feature = "kmiri"))]
     fn invalidate(address: VirtualAddress) {
-        unsafe { kern_miri_tlb_flush_addr(address.data()) }
+        crate::kmiri::flush(address.data())
     }
 
     #[cfg(all(miri, feature = "kmiri"))]
     fn invalidate_all() {
-        unsafe { kern_miri_tlb_flush_all(false) }
+        crate::kmiri::flush_all()
     }
 
     #[cfg(all(miri, feature = "kmiri"))]
     fn table(_: TableKind) -> PhysicalAddress {
-        PhysicalAddress::new(BSP_ROOT.load(core::sync::atomic::Ordering::Acquire))
+        PhysicalAddress::new(crate::kmiri::root())
     }
 
     #[cfg(all(miri, feature = "kmiri"))]
     unsafe fn set_table(_: TableKind, address: PhysicalAddress) {
-        // Single BSP, before interrupt delivery. Emulate CR3 without PCID.
-        unsafe {
-            kern_miri_set_root_page_table(address.data());
-            BSP_ROOT.store(address.data(), core::sync::atomic::Ordering::Release);
-            kern_miri_tlb_flush_all(false);
-        }
+        unsafe { crate::kmiri::install(address.data()) }
     }
 
     fn virt_is_valid(address: VirtualAddress) -> bool {
@@ -147,14 +142,4 @@ mod tests {
         no(0x1337_8000_0000_0000);
         no(0x0000_8000_0000_0000);
     }
-}
-
-#[cfg(all(miri, feature = "kmiri"))]
-static BSP_ROOT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
-#[cfg(all(miri, feature = "kmiri"))]
-unsafe extern "Rust" {
-    fn kern_miri_set_root_page_table(paddr: usize);
-    fn kern_miri_tlb_flush_addr(vaddr: usize);
-    fn kern_miri_tlb_flush_all(global: bool);
 }

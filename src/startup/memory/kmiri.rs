@@ -162,3 +162,20 @@ pub(crate) unsafe fn frames(base: PhysicalAddress, order: u32, allocated: bool) 
 
 pub(crate) mod schedule;
 pub(crate) mod user;
+
+unsafe extern "Rust" {
+    pub(crate) fn kern_miri_irq_disable();
+    pub(crate) fn kern_miri_irq_enable();
+    pub(crate) fn kern_miri_wait_for_interrupt(enable: bool);
+    fn kern_miri_time_now() -> u64;
+}
+
+pub(crate) fn time_now() -> u128 {
+    unsafe { kern_miri_time_now().into() }
+}
+
+pub(crate) use self::{
+    kern_miri_irq_disable as irq_disable, kern_miri_irq_enable as irq_enable,
+    kern_miri_object_born as object_born, kern_miri_object_died as object_died,
+    kern_miri_pool_born as pool_born, kern_miri_wait_for_interrupt as wait_for_interrupt,
+};

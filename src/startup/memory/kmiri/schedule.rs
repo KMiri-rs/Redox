@@ -13,12 +13,9 @@ static IDLE: AtomicUsize = AtomicUsize::new(usize::MAX);
 unsafe extern "Rust" {
     fn kern_miri_context_create(entry: fn(usize), arg: usize, end: usize, size: usize) -> usize;
     fn kern_miri_context_switch(id: usize);
-    fn kern_miri_irq_disable();
     fn kern_miri_irq_is_enabled() -> bool;
     fn kern_miri_timer_set(deadline: u64);
-    fn kern_miri_time_now() -> u64;
     fn kern_miri_register_irq_entry(handler: fn(u32, u32));
-    fn kern_miri_wait_for_interrupt(enable: bool);
 }
 
 pub(crate) fn idle() -> usize {
@@ -27,7 +24,7 @@ pub(crate) fn idle() -> usize {
 
 pub(super) unsafe fn run(args: &super::KernelArgs) -> ! {
     unsafe {
-        kern_miri_irq_disable();
+        super::irq_disable();
         let stack = crate::memory::allocate_p2frame(4, true).unwrap();
         let end = crate::memory::RmmA::phys_to_virt(stack.base()).data()
             + (crate::memory::PAGE_SIZE << 4);
@@ -71,13 +68,13 @@ fn main(arg: usize) {
     unsafe {
         kern_miri_register_irq_entry(timer);
         kern_miri_timer_set(deadline.try_into().unwrap());
-        kern_miri_wait_for_interrupt(false);
+        super::wait_for_interrupt(false);
         assert_eq!(TICKS.load(SeqCst), 0);
         assert_eq!(STEP.load(SeqCst), 2);
-        kern_miri_wait_for_interrupt(true);
-        kern_miri_irq_disable();
+        super::wait_for_interrupt(true);
+        super::irq_disable();
         assert_eq!(TICKS.load(SeqCst), 1);
-        assert!(u128::from(kern_miri_time_now()) >= deadline);
+        assert!(super::time_now() >= deadline);
     }
     context::switch(&mut token);
     assert_eq!(STEP.load(SeqCst), 3);
