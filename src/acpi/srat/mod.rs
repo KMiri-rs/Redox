@@ -51,10 +51,12 @@ pub fn init<A: Arch>(
         )
     };
 
-    // total occupied till now: 1024 bytes, remaining 3072 bytes, can accomodate 128 memory entries
+    // Reserve MAX_DOMAINS slots even on targets with fewer CPUs. Derive
+    // this sibling slice from the allocation, never from a shared CPU slice.
+    const { assert!(MAX_CPU_COUNT as usize <= numa::MAX_DOMAINS) };
     let memories: &'static mut [NumaMemory] = unsafe {
         slice::from_raw_parts_mut(
-            cpus.as_ptr().add(numa::MAX_DOMAINS) as *mut NumaMemory,
+            dom_node_map_ptr.add(2 * numa::MAX_DOMAINS).cast::<NumaMemory>(),
             numa::MAX_DOMAINS,
         )
     };
