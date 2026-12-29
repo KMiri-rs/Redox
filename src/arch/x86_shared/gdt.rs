@@ -240,7 +240,7 @@ pub unsafe fn set_userspace_io_allowed(pcr: *mut ProcessorControlRegion, allowed
 }
 
 #[cold]
-fn init_pcr(pcr: &mut ProcessorControlRegion, stack_end: usize) {
+fn init_pcr(pcr: &mut ProcessorControlRegion, _stack_end: usize) {
     pcr.self_ref = pcr as *mut _;
 
     // Setup the GDT.

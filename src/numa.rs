@@ -1,7 +1,7 @@
 use alloc::string::String;
 use core::slice;
 
-use crate::{cpu_set::LogicalCpuId, percpu};
+use crate::percpu;
 use bitfield::Bit;
 use rmm::{Arch, BumpAllocator, MemoryArea, PhysicalAddress};
 use spin::once::Once;
@@ -51,16 +51,16 @@ pub struct FreeListMask {
 
 impl FreeListMask {
     pub fn enable_index(&mut self, i: usize) {
-        self.mask.set_bit(i, true);
+        Bit::set_bit(&mut self.mask, i, true);
     }
 
     #[allow(unused)]
     pub fn disable_index(&mut self, i: usize) {
-        self.mask.set_bit(i, false);
+        Bit::set_bit(&mut self.mask, i, false);
     }
 
     pub fn is_enabled(&self, i: usize) -> bool {
-        self.mask.bit(i)
+        Bit::bit(&self.mask, i)
     }
 }
 
@@ -147,11 +147,11 @@ pub fn init_mem(mask: Option<&RegionMask>) {
 
 pub fn init_nodes() {
     if let Some(cpus) = NUMA_CPUS.get()
-        && let Some(memories) = NUMA_MEMORY.get()
+        && let Some(_memories) = NUMA_MEMORY.get()
         && let Some(numa_nodes) = NUMA_NODES.get()
     {
         // this is the only place where we have to pero
-        let mut numa_nodes =
+        let numa_nodes =
             unsafe { slice::from_raw_parts_mut(numa_nodes.as_ptr().cast_mut(), self::MAX_DOMAINS) };
 
         for cpu in percpu::all_percpu_blocks() {
@@ -171,10 +171,7 @@ pub fn init_nodes() {
                 if node.is_none() {
                     *node = Some(NumaNode::default());
                 }
-                node.as_mut()
-                    .unwrap()
-                    .cpus
-                    .set_bit(cpu.cpu_id.get() as usize, true);
+                Bit::set_bit(&mut node.as_mut().unwrap().cpus, cpu.cpu_id.get() as usize, true);
             }
         }
 

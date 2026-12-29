@@ -29,7 +29,7 @@ use crate::{
     event,
     memory::{Frame, Page, VirtualAddress, PAGE_SIZE},
     scheme::SchemeId,
-    sync::{CleanLockToken, LockToken, Mutex, RwLock, WaitQueue, L1, L3},
+    sync::{CleanLockToken, LockToken, Mutex, RwLock, L1, L3},
     syscall::{
         data::{Map, StdFsCallMeta},
         error::*,
@@ -1334,7 +1334,7 @@ impl UserInner {
         Ok(num_fds)
     }
 
-    pub fn into_drop(self, token: &mut CleanLockToken) {
+    pub fn into_drop(self, _token: &mut CleanLockToken) {
         // TODO?
     }
 }

@@ -866,7 +866,7 @@ fn init_sections(allocator: &mut BumpAllocator<RmmA>) -> Option<numa::RegionMask
                 let page_info_max_count = core::cmp::min(pages_left, MAX_SECTION_PAGE_COUNT);
                 let pages_to_next_section =
                     (MAX_SECTION_SIZE - (base.base().data() % MAX_SECTION_SIZE)) / PAGE_SIZE;
-                let mut page_info_count =
+                let page_info_count =
                     core::cmp::min(page_info_max_count, pages_to_next_section);
 
                 let page_info_array_size_pages =
@@ -1468,7 +1468,7 @@ pub fn page_fault_handler(
 fn find_newest_killable_context(token: &mut CleanLockToken) -> Option<Arc<ContextLock>> {
     let mut newest_ctx = None;
     let mut newest_pid = 0;
-    let cpu_id = Some(crate::cpu_id());
+    let _cpu_id = Some(crate::cpu_id());
     {
         let mut contexts_guard = context::contexts(token.downgrade());
         let (contexts_guard, mut token_lock) = contexts_guard.token_split();

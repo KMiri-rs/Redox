@@ -70,7 +70,7 @@ pub fn syscall(
         d: usize,
         e: usize,
         f: usize,
-        g: usize,
+        _g: usize,
         token: &mut CleanLockToken,
     ) -> Result<usize> {
         let fd = FileHandle::from(b);

@@ -33,7 +33,6 @@ use crate::{
 };
 
 use super::{
-    empty_cr3,
     memory::{AddrSpaceWrapper, GrantFileRef},
     ContextQueueKey,
 };

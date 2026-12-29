@@ -1079,7 +1079,7 @@ fn try_direct_switch_back(
     let addr_space = next_guard
         .addr_space()
         .ok()
-        .map(|addrsp| unsafe { AddrSpaceSwitchReadGuard::read(addrsp.clone(), token.token()) });
+        .map(|addrsp| AddrSpaceSwitchReadGuard::read(addrsp.clone(), token.token()));
 
     let was_idle = Arc::ptr_eq(
         prev_guard.rwlock(),
@@ -1162,7 +1162,7 @@ pub fn direct_switch_to(
     let addr_space = next_context_guard
         .addr_space()
         .ok()
-        .map(|addrsp| unsafe { AddrSpaceSwitchReadGuard::read(addrsp.clone(), token.token()) });
+        .map(|addrsp| AddrSpaceSwitchReadGuard::read(addrsp.clone(), token.token()));
 
     unsafe {
         switch_to(

@@ -52,11 +52,11 @@ fn init_cache_domain(percpu: &PercpuBlock) {
 
     let l2_siblings = all_percpu_blocks()
         .map(|e| (e.cpu_id, e.cache_info.l2_cacheid.get().unwrap()))
-        .filter(|(cpu_id, cache_id)| *cache_id == this_l2_cache_id);
+        .filter(|(_cpu_id, cache_id)| *cache_id == this_l2_cache_id);
 
     let l3_siblings = all_percpu_blocks()
         .map(|e| (e.cpu_id, e.cache_info.l3_cacheid.get().unwrap()))
-        .filter(|(cpu_id, cache_id)| *cache_id == this_l3_cache_id);
+        .filter(|(_cpu_id, cache_id)| *cache_id == this_l3_cache_id);
 
     for (cpu_id, _) in l2_siblings {
         l2_domain.atomic_set(cpu_id);

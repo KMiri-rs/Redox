@@ -9,7 +9,6 @@ use crate::{
         context::SyscallFrame,
         file::{FileDescription, FileDescriptor, InternalFlags, KernelSchemeRef},
         memory::{AddrSpace, AddrSpaceWrapper, Grant, PageSpan},
-        ContextRef,
     },
     event,
     sync::{CleanLockToken, RwLock, RwLockWriteGuard},
@@ -46,7 +45,7 @@ pub fn exit_this_context(excp: Option<syscall::Exception>, token: &mut CleanLock
 pub fn exit_context_pre(
     context: &mut RwLockWriteGuard<'_, crate::sync::L4, context::Context>,
 ) -> (Option<AddrSpaceWrapper>, FdTbl) {
-    let (context, token) = context.token_split();
+    let (context, _token) = context.token_split();
     let close_files = Arc::try_unwrap(mem::take(&mut context.files))
         .map_or_else(|_| FdTbl::new(), RwLock::into_inner);
     let addrspace_opt = context
