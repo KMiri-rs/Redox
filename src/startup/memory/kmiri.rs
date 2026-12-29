@@ -109,7 +109,8 @@ fn miri_start(argc: isize, argv: *const *const u8) -> isize {
         bsp.write(PercpuBlock::init(LogicalCpuId::BSP));
         crate::percpu::init_tlb_shootdown(LogicalCpuId::BSP, bsp);
         crate::numa::init(&mut alloc);
-        crate::memory::init_mm(&mut alloc);
+        let regions = crate::memory::init_mm(&mut alloc);
+        crate::numa::init_mem(regions.as_ref());
         let used = crate::memory::used_frames();
         let first = crate::memory::allocate_frame(true).unwrap();
         let addr = CurrentRmmArch::phys_to_virt(first.base()).data() as *mut usize;

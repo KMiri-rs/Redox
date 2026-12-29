@@ -56,7 +56,9 @@ fn main(arg: usize) {
     context::init(&mut token, stack);
     assert!(context::try_current().is_some());
     println!("Redox kmain context OK");
-    let task = context::spawn(false, None, worker, &mut token).unwrap();
+    // The scheduler queues only userspace-capable contexts. The worker stays
+    // in its kernel entry while testing blocking and timer wakeups.
+    let task = context::spawn(true, None, worker, &mut token).unwrap();
     task.write(token.token()).status = Status::Runnable;
     context::wakeup_context(&task, None, &mut token.downgrade());
     context::switch(&mut token);
