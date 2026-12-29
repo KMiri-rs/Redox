@@ -8,21 +8,24 @@ use crate::{
         gdt::{pcr, GDT_USER_FS, GDT_USER_GS},
         interrupt::{self, InterruptStack},
     },
+    common::aligned_box::AlignedBox,
     context::context::Kstack,
     memory::RmmA,
     percpu::PercpuBlock,
     syscall::FloatRegisters,
 };
 
-/// This must be used by the kernel to ensure that context switches are done atomically
-/// Compare and exchange this to true when beginning a context switch on any CPU
-/// The `Context::switch_to` function will set it back to false, allowing other CPU's to switch
-/// This must be done, as no locks can be held on the stack during switch
-pub static CONTEXT_SWITCH_LOCK: AtomicBool = AtomicBool::new(false);
-
 const ST_RESERVED: u128 = 0xFFFF_FFFF_FFFF_0000_0000_0000_0000_0000;
 
 pub const KFX_ALIGN: usize = 16;
+
+pub fn new_kfx() -> Result<AlignedBox<[u8], { KFX_ALIGN }>> {
+    let mut kfx = AlignedBox::try_zeroed_slice(crate::arch::kfx_size())?;
+    /// FCW - x86 FPU exception mask
+    kfx[0..2].copy_from_slice(&0x037F_u16.to_ne_bytes());
+    /// TODO: MXCSR
+    Ok(kfx)
+}
 
 #[derive(Clone, Debug)]
 #[repr(C)]
@@ -216,9 +219,7 @@ pub unsafe fn switch_to(prev: &mut super::Context, next: &mut super::Context) {
     unsafe {
         let pcr = crate::arch::gdt::pcr();
 
-        if let Some(ref stack) = next.kstack {
-            crate::arch::gdt::set_tss_stack(pcr, stack.initial_top() as usize);
-        }
+        crate::arch::gdt::set_tss_stack(pcr, next.kstack.initial_top() as usize);
         crate::arch::gdt::set_userspace_io_allowed(pcr, next.arch.userspace_io_allowed);
 
         core::arch::asm!("
@@ -236,9 +237,6 @@ pub unsafe fn switch_to(prev: &mut super::Context, next: &mut super::Context) {
             prev.arch.gsbase = gdt[GDT_USER_GS].offset() as usize;
             gdt[GDT_USER_GS].set_offset(next.arch.gsbase as u32);
         }
-        PercpuBlock::current()
-            .new_addrsp_tmp
-            .set(next.addr_space.clone());
 
         core::arch::asm!(
             "call {inner}",

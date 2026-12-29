@@ -1,7 +1,5 @@
 //! See <https://uefi.org/htmlspecs/ACPI_Spec_6_4_html/05_ACPI_Software_Programming_Model/ACPI_Software_Programming_Model.html#system-resource-affinity-table-srat>
 
-use core::slice;
-
 use rmm::{Arch, BumpAllocator, FrameAllocator};
 use spin::once::Once;
 
@@ -9,7 +7,7 @@ use crate::{
     acpi::{rxsdt::Rxsdt, sdt::Sdt, RXSDT_ENUM},
     cpu_set::MAX_CPU_COUNT,
     memory,
-    numa::{self, NumaMemory},
+    numa::{self, NumaMemory, NumaNode, NumaNodeID},
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -19,6 +17,14 @@ mod arch;
 /// Length of the reserved space after the standard SDT header, before subtables.
 const SRAT_RESERVED_LEN: usize = 12;
 
+#[repr(C)]
+struct NumaInfo {
+    dom_node_map: [Option<NumaNodeID>; numa::MAX_DOMAINS],
+    cpus: [Option<NumaNodeID>; MAX_CPU_COUNT as usize],
+    memories: [Option<NumaMemory>; numa::MAX_MEM_REGIONS],
+    _nodes: [Option<NumaNode>; numa::MAX_DOMAINS],
+}
+
 #[repr(C, packed)]
 pub struct Srat {
     sdt: &'static Sdt,
@@ -27,42 +33,27 @@ pub struct Srat {
 
 pub fn init<A: Arch>(
     allocator: &mut BumpAllocator<A>,
-    map: &Once<&'static [u32]>,
-    once_cpus: &Once<&'static [u32]>,
-    mem: &Once<&'static [NumaMemory]>,
+    map: &Once<&'static [Option<NumaNodeID>]>,
+    once_cpus: &Once<&'static [Option<NumaNodeID>]>,
+    mem: &Once<&'static [Option<NumaMemory>]>,
 ) {
-    let dom_node_map = allocator
-        .allocate(rmm::FrameCount::new(2))
+    let numa_info = allocator
+        .allocate(rmm::FrameCount::new(
+            size_of::<NumaInfo>().div_ceil(A::PAGE_SIZE),
+        ))
         .expect("Failed to allocate memory for storing NUMA info");
 
-    let dom_node_map_ptr =
-        crate::memory::RmmA::phys_to_virt(dom_node_map).data() as *mut u32;
+    let numa_info = crate::memory::RmmA::phys_to_virt(numa_info).data() as *mut NumaInfo;
+    let NumaInfo {
+        dom_node_map,
+        cpus,
+        memories,
+        _nodes: _,
+    } = unsafe { &mut *numa_info };
 
-    // Occupies 512 bytes (1/8th of a page)
-    let dom_node_map: &'static mut [u32] =
-        unsafe { slice::from_raw_parts_mut(dom_node_map_ptr, numa::MAX_DOMAINS) };
-
-    // occupies 512 bytes (1/8th of a page)
-    let cpus: &'static mut [u32] = unsafe {
-        slice::from_raw_parts_mut(
-            dom_node_map_ptr.add(numa::MAX_DOMAINS) as *mut u32,
-            MAX_CPU_COUNT as usize,
-        )
-    };
-
-    // Reserve MAX_DOMAINS slots even on targets with fewer CPUs. Derive
-    // this sibling slice from the allocation, never from a shared CPU slice.
-    const { assert!(MAX_CPU_COUNT as usize <= numa::MAX_DOMAINS) };
-    let memories: &'static mut [NumaMemory] = unsafe {
-        slice::from_raw_parts_mut(
-            dom_node_map_ptr.add(2 * numa::MAX_DOMAINS).cast::<NumaMemory>(),
-            numa::MAX_DOMAINS,
-        )
-    };
-
-    dom_node_map.fill(u32::MAX);
-    cpus.fill(u32::MAX);
-    memories.fill(NumaMemory::default());
+    dom_node_map.fill(None);
+    cpus.fill(None);
+    memories.fill(None);
 
     if let Some(rxsdt) = RXSDT_ENUM.get() {
         for sdt_addr in rxsdt.iter() {
@@ -145,6 +136,7 @@ impl<'a> Iterator for SratIter<'a> {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[expect(clippy::enum_variant_names)]
 pub enum SratEntry {
     LegacyProcessorLocalAffinity(LegacyProcessorLocalAffinity),
     MemoryAffinity(MemoryAffinity),

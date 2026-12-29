@@ -205,8 +205,10 @@ impl<L: Level, T: Default> Default for Mutex<L, T> {
     }
 }
 
+/// Count on loops to trigger deadlock panic.
+/// In non-KVM environment the ideal number is 100x lower.
 #[cfg(feature = "busy_panic")]
-pub const DEADLOCK_SPIN_CAP: usize = 5000;
+pub const DEADLOCK_SPIN_CAP: usize = 2_000_000;
 
 impl<L: Level, T> Mutex<L, T> {
     /// Creates a new mutex in an unlocked state ready for use
@@ -282,6 +284,7 @@ impl<L: Level, T> Mutex<L, T> {
 ///
 /// The data protected by the mutex can be accessed through this guard via its
 /// `Deref` and `DerefMut` implementations.
+#[clippy::has_significant_drop]
 pub struct MutexGuard<'a, L: Level, T: ?Sized + 'a> {
     inner: spin::MutexGuard<'a, T>,
     lock_token: LockToken<'a, L>,
@@ -492,80 +495,37 @@ impl<L: Level, T> RwLock<L, T> {
         })
     }
 
-    /// Arcquires the lock_token to replace older LockWriteGuard.
-    /// SAFETY: Caller must guarantee lock_token is coming from RwLockWriteGuard::into_token() from the same lock.
-    ///         OR Caller must guarantee lock_token is coming from different lock, which can happen when two lock need to copy data each other.
-    pub unsafe fn rewrite<'a>(
-        &'a self,
-        lock_token: LockToken<'a, L>,
-    ) -> RwLockWriteGuard<'a, L, T> {
-        let inner = {
-            #[cfg(feature = "busy_panic")]
-            let mut i = DEADLOCK_SPIN_CAP;
-            let my_percpu = PercpuBlock::current();
-            loop {
-                match self.inner.try_write() {
-                    Some(inner) => break inner,
-                    None => {
-                        my_percpu.maybe_handle_tlb_shootdown();
-                        core::hint::spin_loop();
-                        #[cfg(feature = "busy_panic")]
-                        {
-                            i -= 1;
-                            if i == 0 {
-                                panic!("Deadlock at write may have triggered")
-                            }
-                        }
-                    }
-                }
-            }
-        };
-        RwLockWriteGuard { inner, lock_token }
-    }
-
-    /// Arcquires the lock_token to replace older LockUpgradableGuard.
-    /// SAFETY: Caller must guarantee lock_token is coming from RwLockUpgradableGuard::into_token() from the same lock.
-    pub unsafe fn reupgradeable_read<'a>(
-        &'a self,
-        lock_token: LockToken<'a, L>,
-    ) -> RwLockUpgradableGuard<'a, L, T> {
-        let inner = {
-            #[cfg(feature = "busy_panic")]
-            let mut i = DEADLOCK_SPIN_CAP;
-            let my_percpu = PercpuBlock::current();
-            loop {
-                match self.inner.try_upgradeable_read() {
-                    Some(inner) => break inner,
-                    None => {
-                        my_percpu.maybe_handle_tlb_shootdown();
-                        core::hint::spin_loop();
-                        #[cfg(feature = "busy_panic")]
-                        {
-                            i -= 1;
-                            if i == 0 {
-                                panic!("Deadlock at reupgradeable_read may have triggered")
-                            }
-                        }
-                    }
-                }
-            }
-        };
-        RwLockUpgradableGuard { inner, lock_token }
-    }
-
     // Unsafe due to not using token, currently required by context::switch
     pub unsafe fn write_arc(self: &Arc<Self>) -> ArcRwLockWriteGuard<L, T> {
-        core::mem::forget(self.inner.write());
-        ArcRwLockWriteGuard {
-            rwlock: self.clone(),
+        #[cfg(feature = "busy_panic")]
+        let mut i = DEADLOCK_SPIN_CAP;
+        let my_percpu = PercpuBlock::current();
+        loop {
+            match self.inner.try_write() {
+                Some(guard) => {
+                    core::mem::forget(guard);
+                    return ArcRwLockWriteGuard {
+                        rwlock: self.clone(),
+                    };
+                }
+                None => {
+                    my_percpu.maybe_handle_tlb_shootdown();
+                    core::hint::spin_loop();
+                    #[cfg(feature = "busy_panic")]
+                    {
+                        i -= 1;
+                        if i == 0 {
+                            panic!("Deadlock at write_arc may have triggered")
+                        }
+                    }
+                }
+            }
         }
     }
 
     // Unsafe due to not using token, currently required by context::switch
     pub unsafe fn try_write_arc(self: &Arc<Self>) -> Option<ArcRwLockWriteGuard<L, T>> {
-        let Some(guard) = self.inner.try_write() else {
-            return None;
-        };
+        let guard = self.inner.try_write()?;
         core::mem::forget(guard);
         Some(ArcRwLockWriteGuard {
             rwlock: self.clone(),
@@ -574,6 +534,7 @@ impl<L: Level, T> RwLock<L, T> {
 }
 
 /// RAII structure used to release the exclusive write access of a lock when dropped
+#[clippy::has_significant_drop]
 pub struct RwLockWriteGuard<'a, L: Level, T> {
     inner: spin::RwLockWriteGuard<'a, T>,
     lock_token: LockToken<'a, L>,
@@ -616,6 +577,7 @@ impl<L: Level, T> core::ops::DerefMut for RwLockWriteGuard<'_, L, T> {
 }
 
 /// RAII structure used to release the shared read access of a lock when dropped.
+#[clippy::has_significant_drop]
 pub struct RwLockReadGuard<'a, L: Level, T> {
     inner: spin::RwLockReadGuard<'a, T>,
     lock_token: LockToken<'a, L>,
@@ -638,6 +600,7 @@ impl<L: Level, T> core::ops::Deref for RwLockReadGuard<'_, L, T> {
 }
 
 /// RAII structure used to release the shared read access of a lock when dropped. Allows upgrade to RW lock
+#[clippy::has_significant_drop]
 pub struct RwLockUpgradableGuard<'a, L: Level, T> {
     inner: spin::RwLockUpgradableGuard<'a, T>,
     lock_token: LockToken<'a, L>,
@@ -673,6 +636,7 @@ impl<L: Level, T> core::ops::Deref for RwLockUpgradableGuard<'_, L, T> {
     }
 }
 
+#[clippy::has_significant_drop]
 pub struct ArcRwLockReadGuard<L: Level + 'static, T> {
     rwlock: Arc<RwLock<L, T>>,
 }
@@ -708,13 +672,14 @@ impl<L: Level, T> Drop for ArcRwLockReadGuard<L, T> {
     }
 }
 
+#[clippy::has_significant_drop]
 pub struct ArcRwLockWriteGuard<L: Level + 'static, T> {
     rwlock: Arc<RwLock<L, T>>,
 }
 
 impl<L: Level, T> ArcRwLockWriteGuard<L, T> {
-    pub fn rwlock(s: &Self) -> &Arc<RwLock<L, T>> {
-        &s.rwlock
+    pub fn rwlock(&self) -> &Arc<RwLock<L, T>> {
+        &self.rwlock
     }
 }
 

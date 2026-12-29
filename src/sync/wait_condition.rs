@@ -6,7 +6,7 @@ use alloc::{
 };
 
 use crate::{
-    context::{self, unblock_context, ContextLock, PreemptGuardL2},
+    context::{self, unblock_context, ContextLock},
     sync::{CleanLockToken, LockToken, Mutex, L1, L2, L3},
 };
 
@@ -80,9 +80,7 @@ impl WaitCondition {
             let mut token = token.token();
             {
                 let context = current_context_ref.upgradeable_read(token.token());
-                if let Some((control, pctl, _)) = context.sigcontrol()
-                    && control.currently_pending_unblocked(pctl) != 0
-                {
+                if context.is_interrupted() {
                     return false;
                 }
                 context.upgrade().block(reason);
@@ -117,6 +115,14 @@ impl WaitCondition {
             {
                 contexts.swap_remove(index);
                 waited = false;
+            } else {
+                drop(contexts);
+                // Signal can still arrive even if already woken up, in that case we want to assume EINTR happened
+                let current_context_ref = context::current();
+                let context = current_context_ref.read(token.token());
+                if context.is_interrupted() {
+                    waited = false;
+                }
             }
         }
 

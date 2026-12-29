@@ -18,8 +18,8 @@ nr = 265 # mprotect made the metadata read-only
 args = ["4", "0x7fffffffc000"]
 expect = "-14"
 [[user.step]]
-nr = 0x101003db # openat_into(debug root, "", O_RDWR, fd 3)
-args = ["0x4000000000000001", "0x1000", "0", "0x30000", "0", "3"]
+nr = 0x101003da # openat_into2(debug root, "", O_RDWR, fd 3)
+args = ["0x4000000000000001", "0x1000", "0", "0x30000", "3"]
 expect = "3"
 [[user.step]]
 write = "0x1200"

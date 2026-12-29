@@ -22,6 +22,9 @@ pub mod paging;
 /// Initialization and start function
 pub mod start;
 
+/// System power management
+pub(crate) mod pm;
+
 /// Stop function
 pub mod stop;
 
@@ -68,4 +71,17 @@ pub const KFX_SIZE: usize = 1024;
 // This function exists as the KFX size is dynamic on x86_64.
 pub fn kfx_size() -> usize {
     KFX_SIZE
+}
+
+#[inline]
+pub fn current_stack_ptr() -> *mut u8 {
+    let ret: *mut u8;
+    unsafe {
+        core::arch::asm!(
+            "mov {}, sp",
+            out(reg) ret,
+            options(nomem, preserves_flags, nostack),
+        );
+    }
+    ret
 }

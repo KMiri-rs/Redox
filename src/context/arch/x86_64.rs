@@ -1,8 +1,7 @@
 #[cfg(not(all(miri, feature = "kmiri", not(test))))]
 use core::ptr::{addr_of, addr_of_mut};
-use core::sync::atomic::AtomicBool;
 
-use crate::syscall::FloatRegisters;
+use crate::{common::aligned_box::AlignedBox, syscall::FloatRegisters};
 
 use crate::{arch::interrupt::InterruptStack, context::context::Kstack, memory::RmmA};
 #[cfg(not(all(miri, feature = "kmiri", not(test))))]
@@ -12,12 +11,6 @@ use spin::Once;
 use syscall::{error::*, EnvRegisters};
 use x86::msr;
 
-/// This must be used by the kernel to ensure that context switches are done atomically
-/// Compare and exchange this to true when beginning a context switch on any CPU
-/// The `Context::switch_to` function will set it back to false, allowing other CPU's to switch
-/// This must be done, as no locks can be held on the stack during switch
-pub static CONTEXT_SWITCH_LOCK: AtomicBool = AtomicBool::new(false);
-
 const ST_RESERVED: u128 = 0xFFFF_FFFF_FFFF_0000_0000_0000_0000_0000;
 
 #[cfg(cpu_feature_never = "xsave")]
@@ -25,6 +18,15 @@ pub const KFX_ALIGN: usize = 16;
 
 #[cfg(not(cpu_feature_never = "xsave"))]
 pub const KFX_ALIGN: usize = 64;
+
+pub fn new_kfx() -> Result<AlignedBox<[u8], { KFX_ALIGN }>> {
+    let mut kfx = AlignedBox::try_zeroed_slice(crate::arch::kfx_size())?;
+    /// FCW - x86 FPU exception mask
+    kfx[0..2].copy_from_slice(&0x037F_u16.to_ne_bytes());
+    /// MXCSR - SIMD exception mask
+    kfx[24..28].copy_from_slice(&0x1F80_u32.to_ne_bytes());
+    Ok(kfx)
+}
 
 // TODO: stack guarding?
 
@@ -245,9 +247,7 @@ pub unsafe fn empty_cr3() -> rmm::PhysicalAddress {
 
 #[cfg(all(miri, feature = "kmiri", not(test)))]
 pub fn prepare_switch(next: &super::Context) -> usize {
-    crate::percpu::PercpuBlock::current().new_addrsp_tmp.set(next.addr_space.clone());
     next.arch.machine_id.unwrap_or_else(|| {
-        assert!(next.kstack.is_none());
         crate::startup::memory::kmiri::schedule::idle()
     })
 }
@@ -258,9 +258,7 @@ pub unsafe fn switch_to(prev: &mut super::Context, next: &mut super::Context) {
     unsafe {
         let pcr = crate::arch::gdt::pcr();
 
-        if let Some(ref stack) = next.kstack {
-            crate::arch::gdt::set_tss_stack(pcr, stack.initial_top() as usize);
-        }
+        crate::arch::gdt::set_tss_stack(pcr, next.kstack.initial_top() as usize);
         crate::arch::gdt::set_userspace_io_allowed(pcr, next.arch.userspace_io_allowed);
 
         // The syscall ABI allows the kernel to clobber the xmm/ymm/zmm registers. Hence, if the
@@ -310,7 +308,7 @@ pub unsafe fn switch_to(prev: &mut super::Context, next: &mut super::Context) {
         if next.inside_syscall {
             core::arch::asm!(concat!(
                 alternative!(
-                    feature: "xsave",
+                    feature: "avx",
                     // AVX is available
                     then: [
                         "vzeroall"
@@ -408,8 +406,6 @@ pub unsafe fn switch_to(prev: &mut super::Context, next: &mut super::Context) {
                 fsbase_off = const offset_of!(Context, fsbase),
             );
         }
-
-        (*pcr).percpu.new_addrsp_tmp.set(next.addr_space.clone());
 
         switch_to_inner(
             &mut prev.arch,

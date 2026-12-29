@@ -1,21 +1,21 @@
 use crate::{
     arch::{device::cpu::registers::control_regs, interrupt::InterruptStack},
+    common::aligned_box::AlignedBox,
     context::context::Kstack,
     percpu::PercpuBlock,
     syscall::FloatRegisters,
 };
-use core::{mem::offset_of, ptr, sync::atomic::AtomicBool};
+use core::{mem::offset_of, ptr};
 use spin::Once;
 use syscall::{EnvRegisters, Result};
 
-/// This must be used by the kernel to ensure that context switches are done atomically
-/// Compare and exchange this to true when beginning a context switch on any CPU
-/// The `Context::switch_to` function will set it back to false, allowing other CPU's to switch
-/// This must be done, as no locks can be held on the stack during switch
-pub static CONTEXT_SWITCH_LOCK: AtomicBool = AtomicBool::new(false);
-
 // 512 bytes for registers, extra bytes for fpcr and fpsr
 pub const KFX_ALIGN: usize = 16;
+
+pub fn new_kfx() -> Result<AlignedBox<[u8], { KFX_ALIGN }>> {
+    let mut kfx = AlignedBox::try_zeroed_slice(crate::arch::kfx_size())?;
+    Ok(kfx)
+}
 
 #[derive(Clone, Debug)]
 pub struct Context {
@@ -103,7 +103,7 @@ impl Context {
             }
         }
 
-        self.set_lr(crate::arch::interrupt::syscall::enter_usermode as usize);
+        self.set_lr(crate::arch::interrupt::syscall::enter_usermode as *const () as usize);
         self.set_x28(func as usize);
         self.set_context_handle();
 
@@ -282,10 +282,6 @@ pub unsafe fn switch_to(prev: &mut super::Context, next: &mut super::Context) {
         if next.arch.fx_loadable {
             fp_load(&mut *(next.kfx.as_mut_ptr() as *mut FloatRegisters));
         }
-
-        PercpuBlock::current()
-            .new_addrsp_tmp
-            .set(next.addr_space.clone());
 
         switch_to_inner(&mut prev.arch, &mut next.arch)
     }

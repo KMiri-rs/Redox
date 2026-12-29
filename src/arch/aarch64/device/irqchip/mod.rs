@@ -1,6 +1,9 @@
-use crate::dtb::irqchip::{InterruptController, IRQ_CHIP};
+use crate::dtb::{
+    irqchip::{InterruptController, IRQ_CHIP},
+    Fdt, FdtNode,
+};
 use alloc::boxed::Box;
-use fdt::{node::FdtNode, Fdt};
+use fdt::properties::PHandle;
 
 pub(crate) mod gic;
 pub(crate) mod gicv3;
@@ -24,16 +27,14 @@ pub(crate) fn new_irqchip(ic_str: &str) -> Option<Box<dyn InterruptController>> 
     }
 }
 
-pub(crate) fn ic_for_chip(fdt: &Fdt, node: &FdtNode) -> Option<usize> {
-    if let Some(_) = node.property("interrupts-extended") {
+pub(crate) fn ic_for_chip<'a>(fdt: &Fdt<'a>, node: &FdtNode<'a>) -> Option<usize> {
+    if let Some(_) = node.raw_property("interrupts-extended") {
         error!("multi-parented device not supported");
         None
-    } else if let Some(irqc_phandle) = node
-        .property("interrupt-parent")
-        .or(fdt.root().property("interrupt-parent"))
-        .and_then(|f| f.as_usize())
+    } else if let Some(phandle) =
+        crate::dtb::interrupt_parent(fdt, *node).and_then(|parent| parent.property::<PHandle>())
     {
-        unsafe { IRQ_CHIP.phandle_to_ic_idx(irqc_phandle as u32) }
+        unsafe { IRQ_CHIP.phandle_to_ic_idx(phandle) }
     } else {
         error!("no irq parent found");
         None

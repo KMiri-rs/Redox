@@ -47,7 +47,7 @@ pub const TICK_INTERVAL: u64 = 3; // Approx 6.75 ms
 pub const BASE_SLICE_TICKS: u64 = TICK_INTERVAL * 3; // Approx 20.25 ms
 pub const NANOS_PER_TICK: u128 = 2_250_000; // 2.25 ms
 pub const STEAL_THRESHOLD: usize = 2;
-pub const STEAL_INTERVAL: usize = 2;
+pub const STEAL_INTERVAL: usize = 16; // Approx 108 ms
 pub const MAX_STEAL: usize = 2;
 
 /// Determines if a given context is eligible to be scheduled on a given CPU (in
@@ -105,6 +105,7 @@ fn update_runnable(
 struct SwitchResultInner {
     _prev_guard: ArcContextLockWriteGuard,
     _next_guard: ArcContextLockWriteGuard,
+    _next_addrsp_guard: Option<AddrSpaceSwitchReadGuard>,
 }
 
 /// Tick function to update PIT ticks and trigger a context switch if necessary.
@@ -134,18 +135,21 @@ pub fn tick(token: &mut CleanLockToken) {
 /// # Safety
 /// This function involves unsafe operations such as resetting state and releasing locks.
 pub unsafe extern "C" fn switch_finish_hook() {
-    unsafe {
-        match PercpuBlock::current().switch_internals.switch_result.take() {
-            Some(switch_result) => {
-                drop(switch_result);
-            }
-            _ => {
-                // TODO: unreachable_unchecked()?
-                crate::arch::stop::emergency_reset();
-            }
+    let percpu = PercpuBlock::current();
+    let switch = match percpu.switch_internals.switch_result.take() {
+        Some(switch_result) => switch_result,
+        _ => {
+            // TODO: unreachable_unchecked()?
+            unsafe { crate::arch::stop::emergency_reset() };
         }
-        crate::percpu::switch_arch_hook();
-    }
+    };
+    unsafe {
+        percpu.switch_arch_hook(
+            switch._prev_guard,
+            switch._next_guard,
+            switch._next_addrsp_guard,
+        );
+    };
 }
 
 /// Drains the cross_cpu_wakeup_list into local_wakeup_list.
@@ -209,6 +213,7 @@ fn switch_inner(
                 schedule_time,
             ),
             // didn't change sched context, so will not change current context
+            ScheduleResult::AlreadyCurrent => return SwitchResult::Switched,
             ScheduleResult::AllContextsIdle => {
                 percpu.stats.set_state(cpu_stats::CpuState::Idle);
 
@@ -216,43 +221,18 @@ fn switch_inner(
             }
         };
 
-    let current_context_lock_ref = percpu.switch_internals.current_context();
-
-    if Arc::ptr_eq(
-        &*current_context_lock_ref,
-        ArcContextLockWriteGuard::rwlock(&next_sched_guard),
-    ) {
-        // We had already switched the current context to the one now picked by the scheduler, so
-        // no switch needs to be done.
-        return SwitchResult::Switched;
-    }
-    let current_context_guard = if Arc::ptr_eq(
-        &*current_context_lock_ref,
-        ArcContextLockWriteGuard::rwlock(&prev_sched_guard),
-    ) {
-        // The previous sched and previous current contexts coincided.
-        // TODO: s/current/real/g
-        prev_sched_guard
-    } else {
-        drop(prev_sched_guard);
-        unsafe { current_context_lock_ref.write_arc() }
-    };
-
     let was_idle = Arc::ptr_eq(
-        &current_context_lock_ref,
+        prev_sched_guard.rwlock(),
         percpu.switch_internals.idle_ctxt.borrow().as_ref().unwrap(),
     );
-    drop(current_context_lock_ref);
-
-    let switch_time = schedule_time;
 
     unsafe {
         switch_to(
             percpu,
-            current_context_guard,
+            prev_sched_guard,
             next_sched_guard,
             next_addrsp_guard,
-            switch_time,
+            schedule_time,
             was_idle,
         );
     }
@@ -266,6 +246,7 @@ enum ScheduleResult {
         next_address_space: Option<AddrSpaceSwitchReadGuard>,
         schedule_time: u128,
     },
+    AlreadyCurrent,
     AllContextsIdle,
 }
 
@@ -287,22 +268,28 @@ fn schedule(
     //set PIT Interrupt counter to 0, giving each process same amount of PIT ticks
     percpu.switch_internals.pit_ticks.set(0);
 
-    // Lock the previous (sched) context.
-    let mut prev_context_guard = {
-        let lock_ref = percpu.switch_internals.sched_context();
-        // We are careful not to lock this context twice
-        unsafe { lock_ref.write_arc() }
+    // Lock the previous (sched) and (real) current context.
+    let (mut prev_context_guard, mut cur_context_guard) = {
+        let sched_lock = percpu.switch_internals.sched_context();
+        let cur_lock = percpu.switch_internals.current_context();
+
+        // We are careful not to lock these contexts twice
+        if Arc::ptr_eq(&sched_lock, &cur_lock) {
+            (unsafe { sched_lock.write_arc() }, None)
+        } else {
+            let (a, b) = unsafe { write_two_arcs(&sched_lock, &cur_lock) };
+            (a, Some(b))
+        }
     };
-    let prev_context_ptr = Arc::as_ptr(ArcContextLockWriteGuard::rwlock(&prev_context_guard));
-    let cur_context_ptr = Arc::as_ptr(&*percpu.switch_internals.current_context());
-
-    /*
-    if !prev_context_guard.is_preemptable() {
-        // Pretend to have finished switching, so CPU is not idled
-        return ScheduleResult::Switched;
-    }
-    */
-
+    let prev_context_ptr = Arc::as_ptr(prev_context_guard.rwlock());
+    let cur_context_ptr = cur_context_guard
+        .as_ref()
+        .map(|g| Arc::as_ptr(g.rwlock()))
+        .unwrap_or(prev_context_ptr);
+    #[cfg(feature = "drop_panic")]
+    assert!(!cur_context_guard
+        .as_ref()
+        .is_some_and(|g| Arc::ptr_eq(g.rwlock(), &percpu.switch_internals.idle_context())));
     {
         // Alarm (previously in update_runnable)
         let mut wakeups = percpu.switch_internals.tmp_wakeups.borrow_mut();
@@ -351,24 +338,34 @@ fn schedule(
                     continue;
                 };
 
-                let Some(mut guard) = (unsafe { context_lock.try_write_arc() }) else {
-                    if let Some(wake) = wake_opt {
-                        run_queue.timers.insert((wake, context_ref));
-                    } else {
-                        percpu
-                            .switch_internals
-                            .local_wakeup_list
-                            .borrow_mut()
-                            .push(context_ref);
-                    }
-                    continue;
+                let mut temp_guard;
+                let guard: &mut Context = if context_ptr == cur_context_ptr {
+                    // must be true because prev_context_ptr != context_ptr
+                    assert!(cur_context_guard.is_some());
+                    cur_context_guard.as_deref_mut().unwrap()
+                } else {
+                    let Some(g) = (unsafe { context_lock.try_write_arc() }) else {
+                        if let Some(wake) = wake_opt {
+                            run_queue.timers.insert((wake, context_ref));
+                        } else {
+                            percpu
+                                .switch_internals
+                                .local_wakeup_list
+                                .borrow_mut()
+                                .push(context_ref);
+                        }
+                        continue;
+                    };
+                    temp_guard = g;
+                    &mut *temp_guard
                 };
 
-                if let Some(wake) = wake_opt {
-                    if guard.status.is_soft_blocked() && guard.wake == Some(wake) {
-                        guard.wake = None;
-                        guard.unblock_no_ipi();
-                    }
+                if let Some(wake) = wake_opt
+                    && guard.status.is_soft_blocked()
+                    && guard.wake == Some(wake)
+                {
+                    guard.wake = None;
+                    guard.unblock_no_ipi();
                 }
 
                 // Non-runnable contexts should obviously not be pushed to the runqueue.
@@ -376,7 +373,9 @@ fn schedule(
                 // Currently scheduled contexts shouldn't either, as they must by construction be
                 // scheduled on another thread (otherwise guard and prev_context_guard would be the
                 // same object, which is also forbidden).
-                if !guard.status.is_runnable() || guard.currently_scheduled {
+                //
+                // The idle context is runnable, but also should not be pushed.
+                if !guard.status.is_runnable() || guard.currently_scheduled || !guard.userspace {
                     continue;
                 }
 
@@ -387,6 +386,12 @@ fn schedule(
                 {
                     continue;
                 }
+
+                // Nor if already pushed to any runqueue
+                if guard.queue_key.is_some() {
+                    continue;
+                }
+                guard.cpu_id = Some(percpu.cpu_id);
 
                 let new_vtime = guard.vtime.max(run_queue.v);
                 guard.vtime = new_vtime;
@@ -403,14 +408,6 @@ fn schedule(
                         .store(run_queue.total_weight, Ordering::Relaxed);
                 }
 
-                if let Some(old_key) = guard.queue_key.take() {
-                    run_queue.queue.remove(&old_key);
-                    percpu
-                        .switch_internals
-                        .queue_len
-                        .store(run_queue.queue.len(), Ordering::Relaxed);
-                }
-
                 guard.vd = new_vtime + scaled_slice as u64;
                 guard.rem_slice = BASE_SLICE_TICKS * SCALE as u64;
                 let key = ContextQueueKey {
@@ -419,9 +416,8 @@ fn schedule(
                     ctxt_id: guard.debug_id,
                 };
                 guard.queue_key = Some(key);
-                drop(guard);
 
-                run_queue.queue.insert(
+                run_queue.queue_insert(
                     key,
                     ContextQueueValue {
                         vtime: new_vtime,
@@ -460,20 +456,21 @@ fn schedule(
     let was_idle = percpu.stats.add_time(percpu_ms) == CpuState::Idle as u8;
     percpu.switch_internals.schedule_time.set(schedule_time);
 
-    let Some((mut next_sched_context, next_address_space)) = select_next_context(
+    let (mut next_sched_context, next_address_space, already_current) = match select_next_context(
         percpu,
         percpu.cpu_id,
         schedule_time,
         percpu_nanos,
         was_idle,
         &mut prev_context_guard,
-    ) else {
-        return ScheduleResult::AllContextsIdle;
+        &mut cur_context_guard,
+    ) {
+        NextContextResult::CurrentContext => (cur_context_guard.take().unwrap(), None, true),
+        NextContextResult::Other(guard, addr_space) => (guard, addr_space, false),
+        NextContextResult::None => return ScheduleResult::AllContextsIdle,
     };
 
-    *percpu.switch_internals.sched_ctxt.borrow_mut() = Some(Arc::clone(
-        ArcContextLockWriteGuard::rwlock(&next_sched_context),
-    ));
+    *percpu.switch_internals.sched_ctxt.borrow_mut() = Some(next_sched_context.rwlock().clone());
 
     prev_context_guard.currently_scheduled = false;
     next_sched_context.currently_scheduled = true;
@@ -484,11 +481,30 @@ fn schedule(
     }
     next_sched_context.schedule_time = schedule_time;
 
-    ScheduleResult::Picked {
-        prev_sched_context: prev_context_guard,
-        next_sched_context,
-        next_address_space,
-        schedule_time,
+    if already_current {
+        ScheduleResult::AlreadyCurrent
+    } else {
+        ScheduleResult::Picked {
+            prev_sched_context: cur_context_guard.unwrap_or(prev_context_guard),
+            next_sched_context,
+            next_address_space,
+            schedule_time,
+        }
+    }
+}
+
+enum NextContextResult {
+    None,
+    CurrentContext,
+    Other(ArcContextLockWriteGuard, Option<AddrSpaceSwitchReadGuard>),
+}
+
+impl NextContextResult {
+    pub fn is_none(&self) -> bool {
+        matches!(self, NextContextResult::None)
+    }
+    pub fn is_some(&self) -> bool {
+        !matches!(self, NextContextResult::None)
     }
 }
 
@@ -499,13 +515,14 @@ fn select_next_context(
     schedule_time: u128,
     elapsed_time: u64,
     was_idle: bool,
-    prev_context_guard: &mut ArcRwLockWriteGuard<L4, Context>,
-) -> Option<(ArcContextLockWriteGuard, Option<AddrSpaceSwitchReadGuard>)> {
+    prev_context_guard: &mut ArcContextLockWriteGuard,
+    cur_context_guard: &mut Option<ArcContextLockWriteGuard>,
+) -> NextContextResult {
     let mut contexts_data = percpu.switch_internals.run_queue.lock();
     let idle_context = percpu.switch_internals.idle_context();
 
     // Lock the previous context.
-    let prev_context_lock = Arc::clone(ArcRwLockWriteGuard::rwlock(prev_context_guard));
+    let prev_context_lock = Arc::clone(prev_context_guard.rwlock());
     let is_idle = Arc::ptr_eq(&prev_context_lock, &idle_context);
     let prev_runnable = !is_idle && prev_context_guard.status.is_runnable();
 
@@ -552,10 +569,10 @@ fn select_next_context(
         }
     }
 
-    let mut eligible_best = None;
+    let mut eligible_best = NextContextResult::None;
     let mut prev_is_eligible = false;
 
-    let mut ineligible_best = None;
+    let mut ineligible_best = NextContextResult::None;
     let mut ineligible_min_vtime = u64::MAX;
     let mut ineligible_vd = u64::MAX;
 
@@ -589,7 +606,7 @@ fn select_next_context(
         }
 
         let Some(context_lock) = context_ref.upgrade() else {
-            weight_change += *context_weight as u64;
+            weight_change += *context_weight;
             contexts_to_remove.push(ContextQueueKey {
                 vd: *vd,
                 rem_slice: *rem_slice,
@@ -605,13 +622,19 @@ fn select_next_context(
             continue;
         }
 
-        let Some(mut guard) = (unsafe { context_lock.try_write_arc() }) else {
-            continue;
+        let mut owned_guard: Option<ArcContextLockWriteGuard> = None;
+        let guard: &mut Context = if next_is_current_ctxt {
+            cur_context_guard.as_deref_mut().unwrap()
+        } else {
+            let Some(g) = (unsafe { context_lock.try_write_arc() }) else {
+                continue;
+            };
+            owned_guard.insert(g)
         };
 
         // next_is_current_sched is false by the above check
         let sw = update_runnable(
-            &mut guard,
+            guard,
             cpu_id,
             schedule_time,
             next_is_current_sched,
@@ -631,7 +654,6 @@ fn select_next_context(
                 rem_slice: *rem_slice,
                 ctxt_id: *ctxt_id,
             });
-            drop(guard);
             continue;
         }
 
@@ -639,31 +661,30 @@ fn select_next_context(
             continue;
         }
 
-        let mut best_addr_space = None;
-        if let Some(addr_space) = &guard.addr_space {
-            let mut t = unsafe { CleanLockToken::new() };
-            if let Some(addr) = addr_space.inner.try_read(t.token()) {
-                best_addr_space = Some(unsafe { AddrSpaceSwitchReadGuard::new(addr) });
-            } else {
-                continue;
+        let candidate = if let Some(guard) = owned_guard {
+            let mut best_addr_space = None;
+            if let Some(addr_space) = &guard.addr_space {
+                let mut t = unsafe { CleanLockToken::new() };
+                if let Some(addr) = AddrSpaceSwitchReadGuard::try_read(addr_space, t.token()) {
+                    best_addr_space = Some(addr);
+                } else {
+                    continue;
+                }
             }
-        }
+            NextContextResult::Other(guard, best_addr_space)
+        } else {
+            NextContextResult::CurrentContext
+        };
 
         if *vtime <= contexts_data.v {
             // Eligible
-            eligible_best = Some((guard, best_addr_space));
+            eligible_best = candidate;
             break;
-        } else {
+        } else if *vtime < ineligible_min_vtime {
             // Ineligible
-            if *vtime < ineligible_min_vtime {
-                ineligible_min_vtime = *vtime;
-                ineligible_vd = *vd;
-                if let Some((old_guard, old_addr_space)) = ineligible_best {
-                    drop(old_guard);
-                    drop(old_addr_space);
-                }
-                ineligible_best = Some((guard, best_addr_space));
-            }
+            ineligible_min_vtime = *vtime;
+            ineligible_vd = *vd;
+            ineligible_best = candidate;
         }
     }
 
@@ -688,43 +709,54 @@ fn select_next_context(
         let prev_is_earliest = prev_runnable && prev_context_guard.vtime <= ineligible_min_vtime;
 
         if prev_is_earliest {
-            eligible_best = None;
+            eligible_best = NextContextResult::None;
         } else if ineligible_best.is_some() {
             let prev_has_slice = prev_runnable && prev_context_guard.rem_slice > 0;
 
             if prev_has_slice && prev_context_guard.vd <= ineligible_vd {
-                eligible_best = None;
+                eligible_best = NextContextResult::None;
             } else {
-                eligible_best = ineligible_best.take();
+                eligible_best = ineligible_best;
             }
         }
     } else if prev_is_eligible && eligible_best.is_some() {
-        if let Some((ref guard, _)) = eligible_best {
-            if prev_context_guard.vd < guard.vd
-                || (prev_context_guard.vd == guard.vd
-                    && prev_context_guard.rem_slice > guard.rem_slice)
-            {
-                eligible_best = None;
+        let (vd, rem_slice) = match &eligible_best {
+            NextContextResult::CurrentContext => {
+                let g = cur_context_guard.as_ref().unwrap();
+                (g.vd, g.rem_slice)
             }
+            NextContextResult::Other(g, _) => (g.vd, g.rem_slice),
+            NextContextResult::None => unreachable!(),
+        };
+        if prev_context_guard.vd < vd
+            || (prev_context_guard.vd == vd && prev_context_guard.rem_slice > rem_slice)
+        {
+            eligible_best = NextContextResult::None;
         }
     }
 
-    let mut final_winner = None;
+    let mut final_winner = NextContextResult::None;
 
-    if let Some((mut chosen_guard, addr_space)) = eligible_best {
-        if let Some(key) = chosen_guard.queue_key.take() {
+    if eligible_best.is_some() {
+        let key_opt = match &mut eligible_best {
+            NextContextResult::CurrentContext => {
+                cur_context_guard.as_mut().unwrap().queue_key.take()
+            }
+            NextContextResult::Other(g, _) => g.queue_key.take(),
+            NextContextResult::None => unreachable!(),
+        };
+        if let Some(key) = key_opt {
             contexts_data.queue.remove(&key);
             percpu
                 .switch_internals
                 .queue_len
                 .store(contexts_data.queue.len(), Ordering::Relaxed);
         }
-        final_winner = Some((chosen_guard, addr_space));
+        final_winner = eligible_best;
     }
 
     // Work Stealing
     {
-        let local_len = contexts_data.queue.len();
         let num_cpu = crate::cpu_count();
         let curr_cpu = cpu_id.get();
 
@@ -732,10 +764,14 @@ fn select_next_context(
             .switch_internals
             .steal_counter
             .fetch_add(1, Ordering::Relaxed)
-            % STEAL_INTERVAL;
+            % if is_idle && final_winner.is_none() {
+                2
+            } else {
+                STEAL_INTERVAL
+            };
 
-        let mut steal_hint = None;
-        let should_steal = local_len == 0
+        let should_steal = counter == 0
+          /* // disabled: causing livelock in webkit
             || (counter == 0 && {
                 let mut max_neighbour = 0;
 
@@ -744,7 +780,7 @@ fn select_next_context(
                         continue;
                     }
 
-                    if let Some(p) = get_percpu_block(LogicalCpuId::new(i as u32)) {
+                    if let Some(p) = get_percpu_block(LogicalCpuId::new(i)) {
                         let neighbour_len = p.switch_internals.queue_len.load(Ordering::Relaxed);
 
                         if neighbour_len > max_neighbour {
@@ -754,18 +790,14 @@ fn select_next_context(
                     }
                 }
 
-                max_neighbour > local_len.saturating_add(STEAL_THRESHOLD)
-            });
+                max_neighbour > contexts_data.queue.len().saturating_add(STEAL_THRESHOLD)
+            })*/;
 
         if should_steal {
-            let targets = steal_hint
-                .into_iter()
-                .chain((1..num_cpu).map(|i| (curr_cpu + i) % num_cpu));
+            let targets = (1..num_cpu).map(|i| (curr_cpu + i) % num_cpu);
 
             for target_cpu in targets {
-                if target_cpu == curr_cpu {
-                    continue;
-                }
+                debug_assert_ne!(target_cpu, curr_cpu, "must not steal itself");
                 let Some(target_percpu) = get_percpu_block(LogicalCpuId::new(target_cpu)) else {
                     continue;
                 };
@@ -778,18 +810,29 @@ fn select_next_context(
                     continue;
                 }
 
+                let target_len = target_percpu
+                    .switch_internals
+                    .queue_len
+                    .load(Ordering::Relaxed);
+
+                let my_load = contexts_data.queue.len() + if !is_idle { 1 } else { 0 };
+                // target_len + 1 to account for running task
+                if target_len + 1 < my_load + STEAL_THRESHOLD {
+                    continue;
+                }
+
                 let Some(mut target_queue) = target_percpu.switch_internals.run_queue.try_lock()
                 else {
                     continue;
                 };
 
+                // Check again to avoid TOCTOU
                 let target_len = target_queue.queue.len();
-
-                let extra = target_len.saturating_sub(contexts_data.queue.len());
-                if extra < 2 {
+                if target_len + 1 < my_load + STEAL_THRESHOLD {
                     continue;
                 }
 
+                let extra = target_len.saturating_sub(contexts_data.queue.len());
                 let want = (extra / 2).clamp(1, MAX_STEAL);
 
                 let mut stolen = percpu.switch_internals.tmp_steal.borrow_mut();
@@ -802,7 +845,7 @@ fn select_next_context(
                         weight,
                         context_ref,
                     },
-                ) in target_queue.queue.iter().step_by(2)
+                ) in target_queue.queue.iter()
                 {
                     if stolen.len() >= want {
                         break;
@@ -827,35 +870,47 @@ fn select_next_context(
                     let mut best_addr_space = None;
                     if let Some(addr_space) = &guard.addr_space {
                         let mut t = unsafe { CleanLockToken::new() };
-                        match addr_space.inner.try_read(t.token()) {
-                            Some(addr) => {
-                                best_addr_space =
-                                    Some(unsafe { AddrSpaceSwitchReadGuard::new(addr) })
-                            }
+                        match AddrSpaceSwitchReadGuard::try_read(addr_space, t.token()) {
+                            Some(addr) => best_addr_space = Some(addr),
                             None => continue,
                         }
                     }
 
-                    stolen.push((*key, *weight, context_ref.clone(), guard, best_addr_space));
+                    stolen.push(WorkStealingCandidate {
+                        key: *key,
+                        weight: *weight,
+                        context_ref: context_ref.clone(),
+                        guard,
+                        addr_space: best_addr_space,
+                    });
                 }
 
                 if stolen.is_empty() {
                     continue;
                 }
 
-                for (key, weight, context_ref, mut guard, addr_space) in stolen.drain(..) {
+                for WorkStealingCandidate {
+                    key,
+                    weight,
+                    context_ref,
+                    mut guard,
+                    addr_space,
+                } in stolen.drain(..)
+                {
                     target_queue.queue.remove(&key);
                     target_queue.total_weight = target_queue.total_weight.saturating_sub(weight);
                     guard.queue_key = None;
 
                     let offset = guard.vtime as i128 - target_queue.v as i128;
                     guard.vtime = (contexts_data.v as i128 + offset).max(0) as u64;
+                    guard.cpu_id = Some(cpu_id);
 
                     let scaled_slice = guard.rem_slice / weight;
                     guard.vd = guard.vtime.saturating_add(scaled_slice);
+                    contexts_data.total_weight = contexts_data.total_weight.saturating_add(weight);
 
                     if final_winner.is_none() && !prev_runnable {
-                        final_winner = Some((guard, addr_space));
+                        final_winner = NextContextResult::Other(guard, addr_space);
                     } else {
                         let new_key = ContextQueueKey {
                             vd: guard.vd,
@@ -863,9 +918,7 @@ fn select_next_context(
                             ctxt_id: guard.debug_id,
                         };
                         guard.queue_key = Some(new_key);
-                        contexts_data.total_weight =
-                            contexts_data.total_weight.saturating_add(weight);
-                        contexts_data.queue.insert(
+                        contexts_data.queue_insert(
                             new_key,
                             ContextQueueValue {
                                 vtime: guard.vtime,
@@ -875,6 +928,7 @@ fn select_next_context(
                         );
                     }
                 }
+                drop(stolen);
 
                 percpu
                     .switch_internals
@@ -896,7 +950,7 @@ fn select_next_context(
                 target_percpu
                     .switch_internals
                     .stealable
-                    .store(!target_queue.queue.is_empty(), Ordering::Relaxed);
+                    .store(target_queue.is_stealable(), Ordering::Relaxed);
 
                 break;
             }
@@ -905,11 +959,11 @@ fn select_next_context(
 
     if final_winner.is_some() || prev_runnable {
         if contexts_data.total_weight > 0 {
-            let v_advance = elapsed_ticks as u128 / contexts_data.total_weight as u128;
+            let v_advance = elapsed_ticks / contexts_data.total_weight as u128;
             contexts_data.v += v_advance as u64;
         }
 
-        if let Some((chosen_guard, addr_space)) = final_winner {
+        if final_winner.is_some() {
             if prev_runnable {
                 let (vd, rem_slice, ctxt_id, vtime) = (
                     prev_context_guard.vd,
@@ -918,13 +972,8 @@ fn select_next_context(
                     prev_context_guard.vtime,
                 );
 
-                if let Some(old_key) = prev_context_guard.queue_key.take() {
-                    contexts_data.queue.remove(&old_key);
-                    percpu
-                        .switch_internals
-                        .queue_len
-                        .store(contexts_data.queue.len(), Ordering::Relaxed);
-                }
+                // must be true because prev context was running
+                assert!(prev_context_guard.queue_key.is_none());
 
                 prev_context_guard.queue_key = Some(ContextQueueKey {
                     vd,
@@ -933,7 +982,7 @@ fn select_next_context(
                 });
 
                 let weight = SCHED_PRIO_TO_WEIGHT[prev_context_guard.prio] as u64;
-                contexts_data.queue.insert(
+                contexts_data.queue_insert(
                     ContextQueueKey {
                         vd,
                         rem_slice: Reverse(rem_slice),
@@ -954,15 +1003,15 @@ fn select_next_context(
             percpu
                 .switch_internals
                 .stealable
-                .store(!contexts_data.queue.is_empty(), Ordering::Relaxed);
+                .store(contexts_data.is_stealable(), Ordering::Relaxed);
 
-            return Some((chosen_guard, addr_space));
+            final_winner
         } else {
             percpu
                 .switch_internals
                 .stealable
-                .store(!contexts_data.queue.is_empty(), Ordering::Relaxed);
-            return None;
+                .store(contexts_data.is_stealable(), Ordering::Relaxed);
+            NextContextResult::None
         }
     } else {
         let prev_is_dead = !is_idle && !prev_context_guard.status.is_runnable();
@@ -970,15 +1019,16 @@ fn select_next_context(
         percpu
             .switch_internals
             .stealable
-            .store(!contexts_data.queue.is_empty(), Ordering::Relaxed);
+            .store(contexts_data.is_stealable(), Ordering::Relaxed);
+        drop(contexts_data);
 
         if (!was_idle || prev_is_dead) && !is_idle {
             // Since the idle context is per-cpu, then assuming its context Arc will only be
             // accessed by a "leaf" that doesn't acquire the runqueue (such as the sys scheme), it
             // should be safe to use a blocking write acquire here.
-            return Some(unsafe { (idle_context.write_arc(), None) });
+            NextContextResult::Other(unsafe { idle_context.write_arc() }, None)
         } else {
-            return None;
+            NextContextResult::None
         }
     }
 }
@@ -1005,9 +1055,7 @@ fn try_direct_switch_back(
         let next_lock = Arc::clone(&sched);
         let prev_lock = Arc::clone(&current);
 
-        (unsafe { prev_lock.write_arc() }, unsafe {
-            next_lock.write_arc()
-        })
+        unsafe { write_two_arcs(&prev_lock, &next_lock) }
     };
 
     // True by definition, as we pick sched_ctxt specifically to switch back to.
@@ -1017,7 +1065,7 @@ fn try_direct_switch_back(
 
     if !matches!(
         update_runnable(
-            &mut *next_guard,
+            &mut next_guard,
             percpu.cpu_id,
             schedule_time,
             next_is_current_sched,
@@ -1031,10 +1079,10 @@ fn try_direct_switch_back(
     let addr_space = next_guard
         .addr_space()
         .ok()
-        .map(|addrsp| unsafe { AddrSpaceSwitchReadGuard::new(addrsp.inner.read(token.token())) });
+        .map(|addrsp| unsafe { AddrSpaceSwitchReadGuard::read(addrsp.clone(), token.token()) });
 
     let was_idle = Arc::ptr_eq(
-        &ArcContextLockWriteGuard::rwlock(&prev_guard),
+        prev_guard.rwlock(),
         percpu.switch_internals.idle_ctxt.borrow().as_ref().unwrap(),
     );
 
@@ -1059,10 +1107,10 @@ pub fn direct_switch_to(
     let schedule_time = crate::time::monotonic(token);
 
     let percpu = PercpuBlock::current();
-    let (prev_context_guard, prev_context_ptr) = {
+    let (prev_context, prev_context_ptr) = {
         let prev_context_ref = context::current();
 
-        // TODO: should this panic?
+        // TODO: this should be removed if possible
         if Arc::ptr_eq(&*prev_context_ref, &next_context) {
             return SwitchResult::Switched;
         }
@@ -1072,21 +1120,22 @@ pub fn direct_switch_to(
             &percpu.switch_internals.idle_context()
         ));
 
-        (
-            unsafe { prev_context_ref.write_arc() },
-            Arc::as_ptr(&*prev_context_ref),
-        )
+        let prev_context_ptr = Arc::as_ptr(&*prev_context_ref);
+        (prev_context_ref, prev_context_ptr)
     };
-    // Always false by the above ptr_eq check.
-    let next_is_current_ctxt = false;
 
     let was_idle = prev_context_ptr
         == Arc::as_ptr(percpu.switch_internals.idle_ctxt.borrow().as_ref().unwrap());
 
-    let mut next_context_guard = unsafe { next_context.write_arc() };
+    let (prev_context_guard, mut next_context_guard) =
+        unsafe { write_two_arcs(&prev_context, &next_context) };
+    drop(prev_context);
+
+    // Always false by write_two_arcs assertion
+    let next_is_current_ctxt = false;
 
     let next_is_current_sched = Arc::ptr_eq(
-        &percpu
+        percpu
             .switch_internals
             .sched_ctxt
             .borrow()
@@ -1097,7 +1146,7 @@ pub fn direct_switch_to(
 
     if !matches!(
         update_runnable(
-            &mut *next_context_guard,
+            &mut next_context_guard,
             percpu.cpu_id,
             schedule_time,
             next_is_current_sched,
@@ -1113,7 +1162,7 @@ pub fn direct_switch_to(
     let addr_space = next_context_guard
         .addr_space()
         .ok()
-        .map(|addrsp| unsafe { AddrSpaceSwitchReadGuard::new(addrsp.inner.read(token.token())) });
+        .map(|addrsp| unsafe { AddrSpaceSwitchReadGuard::read(addrsp.clone(), token.token()) });
 
     unsafe {
         switch_to(
@@ -1136,8 +1185,8 @@ pub fn direct_switch_to(
 // - addr_space_guard must be a guard of the next context's addrsp
 unsafe fn switch_to(
     percpu: &PercpuBlock,
-    mut prev_context_guard: ArcRwLockWriteGuard<L4, Context>,
-    mut next_context_guard: ArcRwLockWriteGuard<L4, Context>,
+    mut prev_context_guard: ArcContextLockWriteGuard,
+    mut next_context_guard: ArcContextLockWriteGuard,
     addr_space_guard: Option<AddrSpaceSwitchReadGuard>,
     switch_time: u128,
     was_idle: bool,
@@ -1151,8 +1200,8 @@ unsafe fn switch_to(
             .sched_ctxt
             .borrow()
             .as_ref()
-            .map_or_else(core::ptr::null, |s| Arc::as_ptr(s));
-        let current_ptr = Arc::as_ptr(ArcRwLockWriteGuard::rwlock(&prev_context_guard));
+            .map_or_else(core::ptr::null, Arc::as_ptr);
+        let current_ptr = Arc::as_ptr(prev_context_guard.rwlock());
 
         if sched_ptr != current_ptr
             && prev_context_guard.queue_key.is_none()
@@ -1211,6 +1260,7 @@ unsafe fn switch_to(
         .set(Some(SwitchResultInner {
             _prev_guard: prev_context_guard,
             _next_guard: next_context_guard,
+            _next_addrsp_guard: addr_space_guard,
         }));
 
     /*let (ptrace_session, ptrace_flags) = if let Some((session, bp)) = ptrace::sessions()
@@ -1252,8 +1302,7 @@ unsafe fn switch_to(
         .set(next_context.being_sigkilled);
 
     unsafe {
-        percpu.new_addrsp_guard.set(addr_space_guard);
-        #[cfg(not(all(miri, feature = "kmiri", not(test))))]
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
         arch::switch_to(prev_context, next_context);
         #[cfg(all(miri, feature = "kmiri", not(test)))]
         {
@@ -1264,13 +1313,45 @@ unsafe fn switch_to(
     }
 }
 
+unsafe fn write_two_arcs(
+    a: &Arc<ContextLock>,
+    b: &Arc<ContextLock>,
+) -> (ArcContextLockWriteGuard, ArcContextLockWriteGuard) {
+    let a_ptr = Arc::as_ptr(a).addr();
+    let b_ptr = Arc::as_ptr(b).addr();
+
+    debug_assert_ne!(
+        a_ptr, b_ptr,
+        "attempted to write-lock the same context twice"
+    );
+
+    unsafe {
+        if a_ptr < b_ptr {
+            let guard_a = a.write_arc();
+            let guard_b = b.write_arc();
+            (guard_a, guard_b)
+        } else {
+            let guard_b = b.write_arc();
+            let guard_a = a.write_arc();
+            (guard_a, guard_b)
+        }
+    }
+}
+
+struct WorkStealingCandidate {
+    key: ContextQueueKey,
+    weight: u64,
+    context_ref: WeakContextRef,
+    guard: ArcContextLockWriteGuard,
+    addr_space: Option<AddrSpaceSwitchReadGuard>,
+}
+
 /// Holds per-CPU state necessary for context switching.
 ///
 /// This struct contains information such as the idle context, current context, and PIT tick counts,
 /// as well as fields required for managing ptrace sessions and signals.
 pub struct ContextSwitchPercpu {
     switch_result: Cell<Option<SwitchResultInner>>,
-    switch_time: Cell<u128>,
     schedule_time: Cell<u128>,
     pit_ticks: Cell<usize>,
 
@@ -1293,15 +1374,7 @@ pub struct ContextSwitchPercpu {
 
     /// Holds the data necessary for work-stealing
     /// (key, weight, context_ref, guard, addr_space)
-    tmp_steal: RefCell<
-        Vec<(
-            ContextQueueKey,
-            u64, // weight
-            WeakContextRef,
-            ArcRwLockWriteGuard<L4, Context>,
-            Option<AddrSpaceSwitchReadGuard>,
-        )>,
-    >,
+    tmp_steal: RefCell<Vec<WorkStealingCandidate>>,
 
     /// Run Queue
     pub(crate) run_queue: SpinMutex<RunContextData>,
@@ -1317,7 +1390,6 @@ impl ContextSwitchPercpu {
         Self {
             switch_result: Cell::new(None),
             schedule_time: Cell::new(0),
-            switch_time: Cell::new(0),
             pit_ticks: Cell::new(0),
             current_ctxt: RefCell::new(None),
             sched_ctxt: RefCell::new(None),
@@ -1344,8 +1416,8 @@ impl ContextSwitchPercpu {
         self.current_ctxt.borrow()
     }
 
-    /// Gets a reference to the current context, which will always be populated after the startup
-    /// code (unless there are kernel bugs).
+    /// Gets a reference to the current context (registers, address space, etc.), which will
+    /// always be populated after the startup code (unless there are kernel bugs).
     pub fn current_context(&self) -> Ref<'_, Arc<ContextLock>> {
         Ref::map(self.current_ctxt.borrow(), |c| {
             c.as_ref().expect("no current context present")
@@ -1353,6 +1425,8 @@ impl ContextSwitchPercpu {
     }
 
     /// Gets a reference to the sched context, also always present after the startup code.
+    /// This usually will be equal to [`Self::current_context`] except in direct-switching,
+    /// which then this will be the one that donating the timeslice to [`Self::current_context`].
     pub fn sched_context(&self) -> Ref<'_, Arc<ContextLock>> {
         Ref::map(self.sched_ctxt.borrow(), |c| {
             c.as_ref().expect("no sched context present")
@@ -1406,7 +1480,7 @@ mod tests {
             unsafe {
                 crate::percpu::init_tlb_shootdown(cpu.cpu_id, core::ptr::from_ref(cpu).cast_mut());
 
-                let idle_context = Arc::new(ContextLock::new(Context::new(None).unwrap()));
+                let idle_context = new_context();
                 cpu.switch_internals.set_idle_context(idle_context);
             }
 
@@ -1430,7 +1504,11 @@ mod tests {
 
     #[cfg(test)]
     pub fn new_context() -> Arc<ContextLock> {
-        Arc::new(ContextLock::new(Context::new(None).unwrap()))
+        use crate::context::context::Kstack;
+
+        Arc::new(ContextLock::new(
+            Context::new(None, Kstack::default()).unwrap(),
+        ))
     }
 
     #[cfg(test)]
@@ -1452,6 +1530,7 @@ mod tests {
         let cpu1 = cpus.pop().unwrap();
         let cpu0 = cpus.pop().unwrap();
 
+        // define 4 tasks (A B C D)
         let tasks = setup_contexts(4);
         let prev_context_0 = new_context();
         // for simplicity this is used for current context and not used in any queue
@@ -1469,20 +1548,25 @@ mod tests {
             task: &Arc<ContextLock>,
             id: u32,
             vtime: u64,
-            mut queue: &mut spin::mutex::SpinMutexGuard<'_, RunContextData>,
+            queue: &mut spin::mutex::SpinMutexGuard<'_, RunContextData>,
         ) {
-            queue.queue.insert(
-                ContextQueueKey {
-                    vd: vtime,
-                    rem_slice: Reverse(vtime),
-                    ctxt_id: id,
-                },
+            let key = ContextQueueKey {
+                vd: vtime,
+                rem_slice: Reverse(vtime),
+                ctxt_id: id,
+            };
+            queue.queue_insert(
+                key,
                 ContextQueueValue {
                     vtime,
                     weight: 1024,
                     context_ref: WeakContextRef(Arc::downgrade(task)),
                 },
             );
+            let mut token = unsafe { CleanLockToken::new() };
+            let mut task = task.write(token.token());
+            assert!(task.queue_key.is_none());
+            task.queue_key = Some(key);
         }
         fn check_and_reset_steal(cpu0: & PercpuBlock) {
             assert_eq!(
@@ -1498,55 +1582,86 @@ mod tests {
         // q0 have empty queue
         {
             let mut q1 = cpu1.switch_internals.run_queue.lock();
-            push_queue(&tasks[0], 0, 200, &mut q1);
+            push_queue(&tasks[0], 0, 200, &mut q1); // task A
             cpu1.switch_internals.queue_len.store(1, Ordering::Relaxed);
         }
 
-        let chosen = select_next_context(cpu0, cpu0.cpu_id, 1000, 100, false, &mut prev_guard_0);
+        let chosen = select_next_context(
+            cpu0,
+            cpu0.cpu_id,
+            1000,
+            100,
+            false,
+            &mut prev_guard_0,
+            &mut None,
+        );
 
         // CPU 0 should be idling and NOT steal from CPU 1
         assert_eq!(cpu0.switch_internals.run_queue.lock().queue.len(), 0);
         assert_eq!(cpu1.switch_internals.run_queue.lock().queue.len(), 1);
         assert_eq!(cpu1.switch_internals.queue_len.load(Ordering::Relaxed), 1);
 
-        assert!(chosen.is_some_and(|(g, _)| Arc::ptr_eq(
-            &cpu0.switch_internals.idle_context(),
-            ArcContextLockWriteGuard::rwlock(&g)
-        )));
+        assert!(matches!(
+            chosen,
+            NextContextResult::Other(g, _) if Arc::ptr_eq(
+                &cpu0.switch_internals.idle_context(),
+                g.rwlock()
+            )
+        ));
         check_and_reset_steal(cpu0);
 
         // second test ---
 
         {
             let mut q1 = cpu1.switch_internals.run_queue.lock();
-            push_queue(&tasks[1], 1, 300, &mut q1);
-            push_queue(&tasks[2], 2, 400, &mut q1);
-            push_queue(&tasks[3], 3, 500, &mut q1);
+            push_queue(&tasks[1], 1, 300, &mut q1); // task B
+            push_queue(&tasks[2], 2, 400, &mut q1); // task C
+            push_queue(&tasks[3], 3, 500, &mut q1); // task D
             cpu1.switch_internals.queue_len.store(4, Ordering::Relaxed);
         }
 
-        let chosen = select_next_context(cpu0, cpu0.cpu_id, 2000, 100, false, &mut prev_guard_0);
+        let chosen = select_next_context(
+            cpu0,
+            cpu0.cpu_id,
+            2000,
+            100,
+            false,
+            &mut prev_guard_0,
+            &mut None,
+        );
 
-        // CPU 0 should steal 2 tasks, 1 is pushed to its own queue
+        // CPU 0 should steal 2 tasks (task A B), 1 task (task B) is pushed to CPU 0 queue
         assert_eq!(cpu0.switch_internals.run_queue.lock().queue.len(), 1);
         assert_eq!(cpu0.switch_internals.queue_len.load(Ordering::Relaxed), 1);
         assert_eq!(cpu1.switch_internals.run_queue.lock().queue.len(), 2);
         assert_eq!(cpu1.switch_internals.queue_len.load(Ordering::Relaxed), 2);
-        assert!(chosen
-            .is_some_and(|(g, _)| Arc::ptr_eq(&tasks[0], ArcContextLockWriteGuard::rwlock(&g))));
+        assert!(matches!(
+            chosen,
+            NextContextResult::Other(g, _) if Arc::ptr_eq(&tasks[0], g.rwlock())
+        ));
         check_and_reset_steal(cpu0);
 
         // third test ---
 
-        let chosen = select_next_context(cpu1, cpu1.cpu_id, 2000, 100, false, &mut prev_guard_0);
+        let chosen = select_next_context(
+            cpu1,
+            cpu1.cpu_id,
+            2000,
+            100,
+            false,
+            &mut prev_guard_0,
+            &mut None,
+        );
 
-        // CPU 1 should not steal task yet, but it has something to do
+        // CPU 1 should not steal task yet, but it has task C running and task D in CPU 1 queue
         assert_eq!(cpu0.switch_internals.run_queue.lock().queue.len(), 1);
         assert_eq!(cpu0.switch_internals.queue_len.load(Ordering::Relaxed), 1);
-        assert_eq!(cpu1.switch_internals.run_queue.lock().queue.len(), 2);
-        assert_eq!(cpu1.switch_internals.queue_len.load(Ordering::Relaxed), 2);
-        assert!(chosen
-            .is_some_and(|(g, _)| Arc::ptr_eq(&tasks[1], ArcContextLockWriteGuard::rwlock(&g))));
+        assert_eq!(cpu1.switch_internals.run_queue.lock().queue.len(), 1);
+        assert_eq!(cpu1.switch_internals.queue_len.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            chosen,
+            NextContextResult::Other(g, _) if Arc::ptr_eq(&tasks[2], g.rwlock())
+        ));
         check_and_reset_steal(cpu1);
 
         // fourth test ---
@@ -1554,29 +1669,39 @@ mod tests {
         let last_task = {
             cpu1.switch_internals.queue_len.store(0, Ordering::Relaxed);
             let mut q1 = cpu1.switch_internals.run_queue.lock();
-            // move the extra task to cpu0
+            // move the task D to cpu0
             q1.queue.pop_last().unwrap()
         };
         {
             let mut q0 = cpu0.switch_internals.run_queue.lock();
-            q0.queue.insert(last_task.0, last_task.1);
+            q0.queue_insert(last_task.0, last_task.1);
             cpu0.switch_internals.queue_len.store(2, Ordering::Relaxed);
         };
         {
             let mut guard = unsafe { tasks[1].write_arc() };
-            // make sure this will be skipped
+            // make sure task B will be skipped
             guard.status = Status::Blocked;
         }
 
-        let chosen = select_next_context(cpu1, cpu1.cpu_id, 2000, 100, false, &mut prev_guard_0);
+        let chosen = select_next_context(
+            cpu1,
+            cpu1.cpu_id,
+            2000,
+            100,
+            false,
+            &mut prev_guard_0,
+            &mut None,
+        );
 
-        // CPU 1 should steal 1 task from CPU 0 used as the chosen one
+        // CPU 1 should steal task D from CPU 0 used as the chosen one, leaving task B in CPU 0 queue
         assert_eq!(cpu0.switch_internals.run_queue.lock().queue.len(), 1);
         assert_eq!(cpu0.switch_internals.queue_len.load(Ordering::Relaxed), 1);
         assert_eq!(cpu1.switch_internals.run_queue.lock().queue.len(), 0);
         assert_eq!(cpu1.switch_internals.queue_len.load(Ordering::Relaxed), 0);
-        assert!(chosen
-            .is_some_and(|(g, _)| Arc::ptr_eq(&tasks[2], ArcContextLockWriteGuard::rwlock(&g))));
+        assert!(matches!(
+            chosen,
+            NextContextResult::Other(g, _) if Arc::ptr_eq(&tasks[3], g.rwlock())
+        ));
         check_and_reset_steal(cpu1);
     }
 }

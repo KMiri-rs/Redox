@@ -4,7 +4,13 @@ use crate::{
     sync::CleanLockToken,
 };
 use core::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-use rmm::Arch;
+use crate::context::context::Kstack;
+use alloc::boxed::Box;
+
+struct Boot {
+    stack: Kstack,
+    bootstrap: Option<crate::startup::Bootstrap>,
+}
 
 static TICKS: AtomicUsize = AtomicUsize::new(0);
 static STEP: AtomicUsize = AtomicUsize::new(0);
@@ -25,18 +31,15 @@ pub(crate) fn idle() -> usize {
 pub(super) unsafe fn run(args: &super::KernelArgs) -> ! {
     unsafe {
         super::irq_disable();
-        let stack = crate::memory::allocate_p2frame(4, true).unwrap();
-        let end = crate::memory::RmmA::phys_to_virt(stack.base()).data()
-            + (crate::memory::PAGE_SIZE << 4);
-        let arg = if args.bootstrap_size != 0 {
-            assert!(args
-                .bootstrap_size
-                .is_multiple_of(crate::memory::PAGE_SIZE as u64));
-            alloc::boxed::Box::into_raw(alloc::boxed::Box::new(args.bootstrap())) as usize
-        } else {
-            0
-        };
-        let id = kern_miri_context_create(main, arg, end, crate::memory::PAGE_SIZE << 4);
+        let stack = Kstack::new(None).unwrap();
+        let end = stack.initial_top() as usize;
+        let size = stack.len();
+        let bootstrap = (args.bootstrap_size != 0).then(|| {
+            assert!(args.bootstrap_size.is_multiple_of(crate::memory::PAGE_SIZE as u64));
+            args.bootstrap()
+        });
+        let arg = Box::into_raw(Box::new(Boot { stack, bootstrap })) as usize;
+        let id = kern_miri_context_create(main, arg, end, size);
         IDLE.store(id, SeqCst);
         kern_miri_context_switch(id);
         panic!("boot context resumed")
@@ -44,14 +47,13 @@ pub(super) unsafe fn run(args: &super::KernelArgs) -> ! {
 }
 
 fn main(arg: usize) {
-    if arg != 0 {
-        // The BSP is the sole recipient of the bootstrap descriptor.
-        let bootstrap =
-            unsafe { alloc::boxed::Box::from_raw(arg as *mut crate::startup::Bootstrap) };
-        crate::startup::kmain(*bootstrap);
+    // Transfer ownership of the active stack to the BSP idle context.
+    let Boot { stack, bootstrap } = *unsafe { Box::from_raw(arg as *mut Boot) };
+    if let Some(bootstrap) = bootstrap {
+        crate::startup::kmain(bootstrap, stack);
     }
     let mut token = unsafe { CleanLockToken::new() };
-    context::init(&mut token);
+    context::init(&mut token, stack);
     assert!(context::try_current().is_some());
     println!("Redox kmain context OK");
     let task = context::spawn(false, None, worker, &mut token).unwrap();

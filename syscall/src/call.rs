@@ -1,6 +1,6 @@
 use super::{
     arch::*,
-    data::{Map, Stat, StdFsCallMeta, TimeSpec},
+    data::{Map, StdFsCallMeta, TimeSpec},
     error::Result,
     flag::*,
     number::*,
@@ -16,11 +16,6 @@ pub fn clock_gettime(clock: usize, tp: &mut TimeSpec) -> Result<usize> {
 /// Copy and transform a file descriptor into specified fd number
 pub fn dup_into(fd: usize, out: usize, buf: &[u8]) -> Result<usize> {
     unsafe { syscall4(SYS_DUP_INTO, fd, buf.as_ptr() as usize, buf.len(), out) }
-}
-
-/// Copy and transform a file descriptor
-pub fn dup2(fd: usize, newfd: usize, buf: &[u8]) -> Result<usize> {
-    unsafe { syscall4(SYS_DUP2, fd, newfd, buf.as_ptr() as usize, buf.len()) }
 }
 
 /// Change file ownership
@@ -60,30 +55,6 @@ pub unsafe fn funmap(addr: usize, len: usize) -> Result<usize> {
 /// Retrieve the canonical path of a file
 pub fn fpath(fd: usize, buf: &mut [u8]) -> Result<usize> {
     unsafe { syscall3(SYS_FPATH, fd, buf.as_mut_ptr() as usize, buf.len()) }
-}
-
-/// Create a link to a file
-pub fn flink<T: AsRef<str>>(fd: usize, path: T) -> Result<usize> {
-    let path = path.as_ref();
-    unsafe { syscall3(SYS_FLINK, fd, path.as_ptr() as usize, path.len()) }
-}
-
-/// Rename a file
-pub fn frename<T: AsRef<str>>(fd: usize, path: T) -> Result<usize> {
-    let path = path.as_ref();
-    unsafe { syscall3(SYS_FRENAME, fd, path.as_ptr() as usize, path.len()) }
-}
-
-/// Get metadata about a file
-pub fn fstat(fd: usize, stat: &mut Stat) -> Result<usize> {
-    unsafe {
-        syscall3(
-            SYS_FSTAT,
-            fd,
-            stat as *mut Stat as usize,
-            mem::size_of::<Stat>(),
-        )
-    }
 }
 
 /// Sync a file descriptor to its underlying medium
@@ -131,32 +102,26 @@ pub fn nanosleep(req: &TimeSpec, rem: &mut TimeSpec) -> Result<usize> {
 }
 
 /// Open a file at a specific path into specified fd number
-pub fn openat_into<T: AsRef<str>>(
+pub fn openat_into(
     fd: usize,
     out: usize,
-    path: T,
+    path: impl AsRef<str>,
     flags: usize,
     fcntl_flags: usize,
 ) -> Result<usize> {
     let path = path.as_ref();
     unsafe {
-        syscall6(
-            SYS_OPENAT_INTO,
+        syscall5(
+            SYS_OPENAT_INTO2,
             fd,
             path.as_ptr() as usize,
-            path.len(),
+            path.len() | (fcntl_flags & O_FCNTL_MASK),
             flags,
-            fcntl_flags,
             out,
         )
     }
 }
 
-/// Remove a file at at specific path
-pub fn unlinkat<T: AsRef<str>>(fd: usize, path: T, flags: usize) -> Result<usize> {
-    let path = path.as_ref();
-    unsafe { syscall4(SYS_UNLINKAT, fd, path.as_ptr() as usize, path.len(), flags) }
-}
 /// Read from a file descriptor into a buffer
 pub fn read(fd: usize, buf: &mut [u8]) -> Result<usize> {
     unsafe { syscall3(SYS_READ, fd, buf.as_mut_ptr() as usize, buf.len()) }
@@ -188,6 +153,10 @@ pub fn sched_yield() -> Result<usize> {
 }
 
 pub trait Call {
+    #[inline]
+    fn extra_flags(&self) -> CallFlags {
+        CallFlags::empty()
+    }
     unsafe fn raw_call(
         &self,
         payload_ptr: *const u8,
@@ -219,6 +188,10 @@ impl Call for usize {
 }
 
 impl Call for &[usize] {
+    #[inline]
+    fn extra_flags(&self) -> CallFlags {
+        CallFlags::MULTIPLE_FDS2
+    }
     unsafe fn raw_call(
         &self,
         payload_ptr: *const u8,
@@ -226,16 +199,19 @@ impl Call for &[usize] {
         flags: CallFlags,
         metadata: &[u64],
     ) -> Result<usize> {
-        let combined_flags = flags | CallFlags::MULTIPLE_FDS;
+        // align_of::<usize>() is >= 4 on all architectures supported by Redox, whereas the kernel
+        // currently only allows MULTIPLE_FDS2 calls to use at most 2.
+        if self.len() > core::mem::align_of::<usize>() {
+            return Err(crate::error::Error::new(crate::error::EINVAL));
+        }
         unsafe {
-            syscall6(
+            syscall5(
                 SYS_CALL,
-                self.as_ptr() as usize,
+                self.as_ptr() as usize | self.len(),
                 payload_ptr as usize,
                 len,
-                metadata.len() | combined_flags.bits(),
+                metadata.len() | flags.bits(),
                 metadata.as_ptr() as usize,
-                self.len() * mem::size_of::<usize>(),
             )
         }
     }
@@ -248,11 +224,12 @@ pub fn call_ro<T: Call>(
     flags: CallFlags,
     metadata: &[u64],
 ) -> Result<usize> {
+    let combined_flags = flags | fd.extra_flags();
     unsafe {
         fd.raw_call(
             payload.as_mut_ptr(),
             payload.len(),
-            flags | CallFlags::READ,
+            combined_flags | CallFlags::READ,
             metadata,
         )
     }
@@ -264,11 +241,12 @@ pub fn call_wo<T: Call>(
     flags: CallFlags,
     metadata: &[u64],
 ) -> Result<usize> {
+    let combined_flags = flags | fd.extra_flags();
     unsafe {
         fd.raw_call(
             payload.as_ptr(),
             payload.len(),
-            flags | CallFlags::WRITE,
+            combined_flags | CallFlags::WRITE,
             metadata,
         )
     }
@@ -280,11 +258,12 @@ pub fn call_rw<T: Call>(
     flags: CallFlags,
     metadata: &[u64],
 ) -> Result<usize> {
+    let combined_flags = flags | fd.extra_flags();
     unsafe {
         fd.raw_call(
             payload.as_mut_ptr(),
             payload.len(),
-            flags | CallFlags::READ | CallFlags::WRITE,
+            combined_flags | CallFlags::READ | CallFlags::WRITE,
             metadata,
         )
     }

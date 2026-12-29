@@ -6,13 +6,11 @@ use crate::{
         memory::{handle_notify_files, AddrSpace, AddrSpaceWrapper, Grant, PageSpan, UnmapVec},
         unblock_context, wakeup_context, Context, ContextLock, Status,
     },
-    cpu_id,
     memory::{Page, VirtualAddress, PAGE_SIZE},
     numa, ptrace,
     scheme::{
-        self,
         memory::{MemoryScheme, MemoryType},
-        FileHandle, KernelScheme, StrOrBytes,
+        FileHandle, KernelScheme,
     },
     sync::{CleanLockToken, LockToken, RwLock, L1, L4},
     syscall::{
@@ -35,6 +33,7 @@ use alloc::{
 use core::{
     mem::size_of,
     num::NonZeroUsize,
+    ops::DerefMut,
     slice, str,
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -42,7 +41,7 @@ use hashbrown::{
     hash_map::{DefaultHashBuilder, Entry},
     HashMap,
 };
-use syscall::{data::GlobalSchemes, Error, NumaMemoryPolicy};
+use syscall::{data::GlobalSchemes, CpuSet, Error, NumaMemoryPolicy};
 
 fn read_from(dst: UserSliceWo, src: &[u8], offset: u64) -> Result<usize> {
     let avail_src = usize::try_from(offset)
@@ -156,7 +155,9 @@ enum ContextHandle {
 
     // TODO: Remove this once openat is implemented, or allow openat-via-dup via e.g. the top-level
     // directory.
-    OpenViaDup,
+    OpenViaDup {
+        owned: bool,
+    },
     SchedAffinity,
 
     MmapMinAddr(Arc<AddrSpaceWrapper>),
@@ -191,7 +192,7 @@ pub fn foreach_addrsp(
         else {
             continue;
         };
-        f(&addrspace, token.token());
+        f(addrspace, token.token());
     }
 }
 
@@ -251,7 +252,7 @@ impl ProcScheme {
             "regs/env" => (ContextHandle::Regs(RegsKind::Env), false),
             "sighandler" => (ContextHandle::Sighandler, false),
             "start" => (ContextHandle::Start, false),
-            "open_via_dup" => (ContextHandle::OpenViaDup, false),
+            "open_via_dup" => (ContextHandle::OpenViaDup { owned: false }, false),
             "mmap-min-addr" => (
                 ContextHandle::MmapMinAddr(Arc::clone(
                     context
@@ -321,7 +322,7 @@ impl ProcScheme {
                             id.get(),
                             Handle {
                                 context,
-                                kind: ContextHandle::OpenViaDup,
+                                kind: ContextHandle::OpenViaDup { owned: true },
                             },
                         );
                         return Ok((id.get(), InternalFlags::empty()));
@@ -333,7 +334,7 @@ impl ProcScheme {
                 (
                     Handle {
                         context,
-                        kind: ContextHandle::OpenViaDup,
+                        kind: ContextHandle::OpenViaDup { owned: false },
                     },
                     false,
                 )
@@ -441,16 +442,18 @@ impl KernelScheme for ProcScheme {
             .remove(&id)
             .ok_or(Error::new(EBADF))?;
 
-        match handle {
-            Handle {
-                context,
-                kind:
-                    ContextHandle::AwaitingAddrSpaceChange {
-                        new,
-                        new_sp,
-                        new_ip,
-                        arg1,
-                    },
+        let context = handle.context;
+        match handle.kind {
+            ContextHandle::OpenViaDup { owned: true } => {
+                let context_ref = context::ContextRef(context);
+                assert!(context::contexts_mut(token.downgrade()).remove(&context_ref));
+                drop(context_ref);
+            }
+            ContextHandle::AwaitingAddrSpaceChange {
+                new,
+                new_sp,
+                new_ip,
+                arg1,
             } => {
                 let old_ctx = try_stop_context(context, token, |context, token| {
                     let regs = context.regs_mut().ok_or(Error::new(EBADFD))?;
@@ -463,7 +466,7 @@ impl KernelScheme for ProcScheme {
                     ))]
                     regs.set_arg1(arg1);
 
-                    Ok(context.set_addr_space(Some(new), token))
+                    Ok(context.set_addr_space(Some((new, token))))
                 })?;
                 if let Some(old_ctx) = old_ctx
                     && let Some(addrspace) = Arc::into_inner(old_ctx)
@@ -475,19 +478,12 @@ impl KernelScheme for ProcScheme {
                     token,
                 );
             }
-            Handle {
-                kind: ContextHandle::AddrSpace { addrspace } | ContextHandle::MmapMinAddr(addrspace),
-                ..
-            } => {
+            ContextHandle::AddrSpace { addrspace } | ContextHandle::MmapMinAddr(addrspace) => {
                 if let Some(addrspace) = Arc::into_inner(addrspace) {
                     addrspace.into_drop(token);
                 }
             }
-
-            Handle {
-                kind: ContextHandle::AwaitingFiletableChange { new_ft },
-                context,
-            } => {
+            ContextHandle::AwaitingFiletableChange { new_ft } => {
                 context.write(token.token()).files = new_ft;
             }
             _ => (),
@@ -527,28 +523,25 @@ impl KernelScheme for ProcScheme {
                     || map.flags.contains(MapFlags::MAP_FIXED_NOREPLACE);
                 let requested_dst_base = (map.address != 0 || fixed).then_some(requested_dst_page);
 
-                let mut src_addr_space_guard = addrspace.acquire_write(token.downgrade());
-                let (src_addr_space, lock_token) = src_addr_space_guard.token_split();
-
                 let src_page_count = NonZeroUsize::new(src_span.count).ok_or(Error::new(EINVAL))?;
+
+                let (mut src_addr_space_guard, mut dst_addrsp_guard) =
+                    addrspace.acquire_two_write(dst_addr_space, token.downgrade());
 
                 let mut notify_files = UnmapVec::new();
 
                 // TODO: Validate flags
                 let result_base = if consume {
-                    dst_addr_space.r#move(
-                        Some((addrspace, &mut *src_addr_space)),
+                    dst_addrsp_guard.r#move(
+                        dst_addr_space,
+                        Some((addrspace, &mut *src_addr_space_guard)),
                         src_span,
                         requested_dst_base,
                         src_page_count.get(),
                         map.flags,
                         Some(&mut notify_files),
-                        lock_token,
                     )?
                 } else {
-                    // SAFETY: We've compared  Arc::ptr_eq(addrspace, dst_addr_space) before
-                    let mut dst_addrsp_guard =
-                        unsafe { dst_addr_space.acquire_rewrite(lock_token) };
                     dst_addrsp_guard.mmap(
                         dst_addr_space,
                         requested_dst_base,
@@ -558,7 +551,7 @@ impl KernelScheme for ProcScheme {
                         |dst_page, _, dst_mapper, flusher| {
                             Grant::borrow(
                                 Arc::clone(addrspace),
-                                src_addr_space,
+                                src_addr_space_guard.deref_mut(),
                                 src_span.base,
                                 dst_page,
                                 src_span.count,
@@ -573,8 +566,8 @@ impl KernelScheme for ProcScheme {
                     )?
                 };
 
+                drop(dst_addrsp_guard);
                 drop(src_addr_space_guard);
-
                 handle_notify_files(notify_files, token);
 
                 Ok(result_base.start_address().data())
@@ -683,15 +676,19 @@ impl KernelScheme for ProcScheme {
     }
 
     fn kfstat(&self, id: usize, buffer: UserSliceWo, token: &mut CleanLockToken) -> Result<()> {
-        let handles = HANDLES.read(token.token());
-        let handle = handles.get(&id).ok_or(Error::new(EBADF))?;
+        let stat = {
+            let handles = HANDLES.read(token.token());
+            let handle = handles.get(&id).ok_or(Error::new(EBADF))?;
 
-        buffer.copy_exactly(&Stat {
-            st_mode: MODE_FILE | 0o666,
-            st_size: handle.fsize()?,
+            Stat {
+                st_mode: MODE_FILE | 0o666,
+                st_size: handle.fsize()?,
 
-            ..Stat::default()
-        })?;
+                ..Stat::default()
+            }
+        };
+
+        buffer.copy_exactly(&stat)?;
 
         Ok(())
     }
@@ -752,7 +749,7 @@ impl KernelScheme for ProcScheme {
                         .map(|(r, fl)| OpenResult::SchemeLocal(r, fl))
                 }
                 Handle {
-                    kind: ContextHandle::OpenViaDup,
+                    kind: ContextHandle::OpenViaDup { owned: _ },
                     context,
                 } => {
                     return self
@@ -886,27 +883,25 @@ impl KernelScheme for ProcScheme {
         &self,
         id: usize,
         descs: Vec<Arc<context::file::LockedFileDescription>>,
-        flags: CallFlags,
+        _flags: CallFlags,
         metadata: &[u64],
         token: &mut CleanLockToken,
     ) -> Result<usize> {
         let context = {
             let mut handles = HANDLES.read(token.token());
-            let (handles, mut token) = handles.token_split();
+            let (handles, _token) = handles.token_split();
             let handle = handles.get(&id).unwrap();
 
             let Handle { context, kind } = handle;
 
-            if let ContextHandle::Filetable { .. } | ContextHandle::NewFiletable { .. } =
-                &handle.kind
-            {
+            if let ContextHandle::Filetable { .. } | ContextHandle::NewFiletable { .. } = &kind {
                 context.clone()
             } else {
                 return Err(Error::new(EBADF));
             }
         };
 
-        let target_fd = metadata.get(0).ok_or(Error::new(EINVAL))?;
+        let target_fd = metadata.first().ok_or(Error::new(EINVAL))?;
 
         if let Some(file) = {
             let mut context = context.read(token.token());
@@ -916,7 +911,7 @@ impl KernelScheme for ProcScheme {
             file.close(token)?;
         }
 
-        let mut file = descs.get(0).unwrap();
+        let file = descs.first().unwrap();
         let mut context = context.write(token.token());
         let (context, mut token) = context.token_split();
         context
@@ -1055,7 +1050,7 @@ impl ContextHandle {
 
                     try_stop_context(context, token, |context, _| match context.regs_mut() {
                         None => {
-                            println!(
+                            warn!(
                                 "{}:{}: Couldn't read registers from stopped process",
                                 file!(),
                                 line!()
@@ -1243,14 +1238,19 @@ impl ContextHandle {
                 Ok(size_of::<usize>())
             }
             Self::SchedAffinity => {
-                let mask = unsafe { buf.read_exact::<crate::cpu_set::RawMask>()? };
+                let cpuset = unsafe { buf.read_exact::<CpuSet>()? };
 
-                context
-                    .write(token.token())
-                    .sched_affinity
-                    .override_from(&mask);
+                unsafe {
+                    context
+                        .write(token.token())
+                        .sched_affinity
+                        .as_mut_ptr()
+                        .as_mut()
+                        .unwrap()
+                        .override_from(cpuset.raw())
+                };
 
-                Ok(size_of_val(&mask))
+                Ok(size_of_val(&cpuset))
             }
             ContextHandle::Status { privileged } => {
                 let mut args = buf.usizes();
@@ -1373,7 +1373,7 @@ impl ContextHandle {
                 }
                 Ok(size_of::<ProcSchemeAttrs>())
             }
-            ContextHandle::OpenViaDup => {
+            ContextHandle::OpenViaDup { owned: _ } => {
                 let mut args = buf.usizes();
 
                 let user_data = args.next().ok_or(Error::new(EINVAL))??;
@@ -1449,7 +1449,7 @@ impl ContextHandle {
                         try_stop_context(context, token, |context, _| match context.regs() {
                             None => {
                                 assert!(!context.running, "try_stop_context is broken, clearly");
-                                println!(
+                                warn!(
                                     "{}:{}: Couldn't read registers from stopped process",
                                     file!(),
                                     line!()
@@ -1504,6 +1504,7 @@ impl ContextHandle {
                     };
                     grants_read += 1;
                 }
+                drop(addr_space);
                 for (src, chunk) in dst
                     .iter()
                     .take(grants_read)
@@ -1517,24 +1518,30 @@ impl ContextHandle {
 
             ContextHandle::Filetable { data, .. } => read_from(buf, data, offset),
             ContextHandle::MmapMinAddr(addrspace) => {
-                let mut token = token.token();
-                let addr = addrspace.acquire_read(token.downgrade());
-                buf.write_usize(addr.mmap_min)?;
+                let mmap_min = {
+                    let mut token = token.token();
+                    let addr = addrspace.acquire_read(token.downgrade());
+                    addr.mmap_min
+                };
+                buf.write_usize(mmap_min)?;
                 Ok(size_of::<usize>())
             }
             ContextHandle::SchedAffinity => {
-                let mask = context.read(token.token()).sched_affinity.to_raw();
+                let mask = syscall::CpuSet::from_raw_mask(
+                    context.read(token.token()).sched_affinity.to_raw(),
+                );
 
-                buf.copy_exactly(crate::cpu_set::mask_as_bytes(&mask))?;
+                buf.copy_exactly(mask.as_bytes())?;
                 Ok(size_of_val(&mask))
             } // TODO: Replace write() with SYS_SENDFD?
             ContextHandle::Status { .. } => {
                 let status = {
-                    let context = context.read(token.token());
-                    match context.status {
-                        Status::Runnable | Status::Dead { excp: None }
-                            if context.being_sigkilled =>
-                        {
+                    let (status, being_sigkilled) = {
+                        let context = context.read(token.token());
+                        (context.status.clone(), context.being_sigkilled)
+                    };
+                    match status {
+                        Status::Runnable | Status::Dead { excp: None } if being_sigkilled => {
                             ContextStatus::ForceKilled
                         }
                         Status::Dead { excp: None } => ContextStatus::Dead,
@@ -1562,9 +1569,10 @@ impl ContextHandle {
             }
             ContextHandle::Attr => {
                 let mut debug_name = [0; 32];
-                let c = &context.read(token.token());
-                let (euid, egid, pid, name, prio) =
-                    (c.euid, c.egid, c.pid as u32, c.name, c.prio as u32);
+                let (euid, egid, pid, name, prio) = {
+                    let c = context.read(token.token());
+                    (c.euid, c.egid, c.pid as u32, c.name, c.prio as u32)
+                };
                 let min = name.len().min(debug_name.len());
                 debug_name[..min].copy_from_slice(&name.as_bytes()[..min]);
                 buf.copy_common_bytes_from_slice(&ProcSchemeAttrs {
@@ -1604,7 +1612,7 @@ impl ContextHandle {
         token: &mut CleanLockToken,
     ) -> Result<usize> {
         match self {
-            ContextHandle::OpenViaDup => {
+            ContextHandle::OpenViaDup { owned: _ } => {
                 let verb: u8 = (*metadata.first().ok_or(Error::new(EINVAL))?)
                     .try_into()
                     .map_err(|_| Error::new(EINVAL))?;
@@ -1620,8 +1628,8 @@ impl ContextHandle {
             }
             ContextHandle::Filetable {
                 filetable,
-                binary_format: _,
-                data: _,
+                binary_format,
+                ..
             } => {
                 let op = syscall::flag::FileTableVerb::try_from_raw(
                     u8::try_from(*metadata.first().ok_or(Error::new(EINVAL))?)
@@ -1631,7 +1639,7 @@ impl ContextHandle {
 
                 match op {
                     FileTableVerb::Close => {
-                        let files = filetable.upgrade().ok_or(Error::new(EBADF))?;
+                        let files = filetable.upgrade().ok_or(Error::new(EOWNERDEAD))?;
                         let payload_chunks = payload.in_exact_chunks(size_of::<usize>());
                         let fds = payload_chunks
                             .map(|chunk| {
@@ -1646,10 +1654,13 @@ impl ContextHandle {
                         });
                         Ok(num_fds)
                     }
-                    FileTableVerb::Dup2 => {
+                    FileTableVerb::Dup2 | FileTableVerb::Move => {
                         let mut it = payload.usizes();
                         let old = FileHandle(it.next().ok_or(Error::new(EINVAL)).flatten()?);
                         let new = FileHandle(it.next().ok_or(Error::new(EINVAL)).flatten()?);
+                        if it.next().is_some() {
+                            return Err(Error::new(EINVAL));
+                        }
 
                         if old == new {
                             return Ok(0);
@@ -1665,7 +1676,11 @@ impl ContextHandle {
 
                         let mut context = context.read(token.token());
                         let (context, mut token) = context.token_split();
-                        let file = context.get_file(old, &mut token).ok_or(Error::new(EBADF))?;
+                        let file = match op {
+                            FileTableVerb::Move => context.remove_file(old, &mut token),
+                            _ => context.get_file(old, &mut token),
+                        }
+                        .ok_or(Error::new(EBADF))?;
                         context
                             .insert_file(new, file, &mut token)
                             .ok_or(Error::new(EMFILE))?;
@@ -1673,7 +1688,7 @@ impl ContextHandle {
                         Ok(0)
                     }
                     FileTableVerb::Resize => {
-                        let files = filetable.upgrade().ok_or(Error::new(EBADF))?;
+                        let files = filetable.upgrade().ok_or(Error::new(EOWNERDEAD))?;
                         let Some(&[which, size]) = metadata.get(1..3) else {
                             return Err(Error::new(EINVAL));
                         };
@@ -1682,12 +1697,73 @@ impl ContextHandle {
                             .resize(which as usize, size as usize)?;
                         Ok(size as usize)
                     }
+                    FileTableVerb::Refresh => {
+                        let filetable = filetable.upgrade().ok_or(Error::new(EOWNERDEAD))?;
+
+                        let new_data = if *binary_format {
+                            let mut data = Vec::new();
+                            for index in filetable
+                                .read(token.token())
+                                .enumerate_fds()
+                                .map(|(i, _)| i)
+                            {
+                                data.extend((index as u64).to_le_bytes());
+                            }
+                            data.into_boxed_slice()
+                        } else {
+                            use core::fmt::Write;
+                            let mut data = String::new();
+                            for index in filetable
+                                .read(token.token())
+                                .enumerate_fds()
+                                .map(|(i, _)| i)
+                            {
+                                writeln!(data, "{}", index).unwrap();
+                            }
+                            data.into_bytes().into_boxed_slice()
+                        };
+
+                        let mut handles = HANDLES.write(token.token());
+                        let entry = handles.get_mut(&fds[0]).ok_or(Error::new(EBADF))?;
+                        if let ContextHandle::Filetable { ref mut data, .. } = entry.kind {
+                            *data = new_data;
+                        }
+
+                        Ok(0)
+                    }
+                    FileTableVerb::Swap => {
+                        let mut it = payload.usizes();
+                        let fd1 = FileHandle(it.next().ok_or(Error::new(EINVAL)).flatten()?);
+                        let fd2 = FileHandle(it.next().ok_or(Error::new(EINVAL)).flatten()?);
+                        if it.next().is_some() {
+                            return Err(Error::new(EINVAL));
+                        }
+
+                        if fd1 == fd2 {
+                            return Ok(0);
+                        }
+                        let mut context = context.read(token.token());
+                        let (context, mut token) = context.token_split();
+                        let file1_opt = context.remove_file(fd1, &mut token);
+                        let file2_opt = context.remove_file(fd2, &mut token);
+                        let (Some(file1), Some(file2)) = (file1_opt, file2_opt) else {
+                            return Err(Error::new(EBADF));
+                        };
+                        context
+                            .insert_file(fd1, file2, &mut token)
+                            .expect("already removed, must succeed");
+                        context
+                            .insert_file(fd2, file1, &mut token)
+                            .expect("already removed, must succeed");
+                        Ok(0)
+                    }
+
                     _ => Err(Error::new(EOPNOTSUPP)),
                 }
             }
             ContextHandle::AddrSpace { addrspace } => {
                 let op = syscall::flag::NumaVerb::try_from_raw(
-                    *metadata.get(0).ok_or(Error::new(EINVAL))?,
+                    *metadata.first().ok_or(Error::new(EINVAL))?,
                 )
                 .ok_or(Error::new(EINVAL))?;
 
@@ -1698,13 +1774,15 @@ impl ContextHandle {
                 }
 
                 if flags.contains(CallFlags::WRITE) {
-                    let mut addrspace = addrspace.acquire_write(token.downgrade());
-                    addrspace.table.utable.allocator_mut().0 =
+                    let mem_policy =
                         NumaMemoryPolicy::try_from(unsafe { payload.read_exact::<u64>()? })?;
+                    let mut addrspace = addrspace.acquire_write(token.downgrade());
+                    addrspace.table.utable.allocator_mut().0 = mem_policy;
                 }
                 if flags.contains(CallFlags::READ) {
                     let addrspace = addrspace.acquire_read(token.downgrade());
                     let mem_policy = (addrspace.table.utable.allocator().0 as u32).to_ne_bytes();
+                    drop(addrspace);
                     payload.copy_from_slice(&mem_policy)?;
                 }
                 Ok(0)
