@@ -4,7 +4,7 @@
 //! provides Unix-like syscalls for primarily Rust applications
 
 #![feature(int_roundings)]
-#![cfg_attr(dtb, feature(iter_next_chunk))]
+#![cfg_attr(target_arch = "riscv64", feature(iter_next_chunk))]
 #![feature(sync_unsafe_cell)]
 #![feature(btree_cursors)]
 #![cfg_attr(not(test), no_std)]
