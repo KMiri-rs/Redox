@@ -1,6 +1,10 @@
 use core::alloc::{GlobalAlloc, Layout};
 
 use crate::memory::Enomem;
+#[cfg(not(test))]
+use crate::ALLOCATOR;
+#[cfg(test)]
+use std::alloc::System as ALLOCATOR;
 
 // Necessary because GlobalAlloc::dealloc requires the layout to be the same, and therefore Box
 // cannot be used for increased alignment directly.
@@ -43,7 +47,7 @@ impl<T, const ALIGN: usize> AlignedBox<T, ALIGN> {
     {
         Ok(unsafe {
             let ptr =
-                crate::ALLOCATOR.alloc_zeroed(layout_upgrade_align(Layout::new::<T>(), ALIGN));
+                ALLOCATOR.alloc_zeroed(layout_upgrade_align(Layout::new::<T>(), ALIGN));
             if ptr.is_null() {
                 return Err(Enomem);
             }
@@ -58,13 +62,7 @@ impl<T, const ALIGN: usize> AlignedBox<[T], ALIGN> {
         T: ValidForZero,
     {
         Ok(unsafe {
-            #[cfg(not(test))]
-            let alloc = &crate::ALLOCATOR;
-
-            #[cfg(test)]
-            let alloc = &std::alloc::System;
-
-            let ptr = alloc.alloc_zeroed(layout_upgrade_align(
+            let ptr = ALLOCATOR.alloc_zeroed(layout_upgrade_align(
                 Layout::array::<T>(len).unwrap(),
                 ALIGN,
             ));
@@ -89,13 +87,12 @@ impl<T: ?Sized, const ALIGN: usize> core::fmt::Debug for AlignedBox<T, ALIGN> {
         )
     }
 }
-#[cfg(not(test))]
 impl<T: ?Sized, const ALIGN: usize> Drop for AlignedBox<T, ALIGN> {
     fn drop(&mut self) {
         unsafe {
             let layout = self.layout();
             core::ptr::drop_in_place(self.inner);
-            crate::ALLOCATOR.dealloc(self.inner.cast(), layout);
+            ALLOCATOR.dealloc(self.inner.cast(), layout);
         }
     }
 }
