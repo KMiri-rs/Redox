@@ -36,6 +36,7 @@ fn panic_handler(info: &PanicInfo) -> ! {
 }
 
 #[cfg_attr(test, expect(dead_code))]
+#[cfg_attr(all(miri, feature = "kmiri", not(test)), expect(dead_code))]
 fn panic_handler_inner(info: &PanicInfo) -> ! {
     println!("KERNEL PANIC: {}", info);
 

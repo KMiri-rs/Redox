@@ -1,4 +1,6 @@
-use core::{arch::asm, num::NonZeroU8};
+#[cfg(not(all(miri, feature = "kmiri")))]
+use core::arch::asm;
+use core::num::NonZeroU8;
 
 use crate::{Arch, PhysicalAddress, TableKind, VirtualAddress};
 

@@ -40,6 +40,7 @@ impl Log {
 pub struct Writer<'a> {
     log: MutexGuard<'a, Option<Log>>,
     display: MutexGuard<'a, Option<DebugDisplay>>,
+    #[cfg(not(all(miri, feature = "kmiri", not(test))))]
     arch: crate::arch::debug::Writer<'a>,
 }
 
@@ -48,6 +49,7 @@ impl<'a> Writer<'a> {
         Writer {
             log: LOG.lock(),
             display: DEBUG_DISPLAY.lock(),
+            #[cfg(not(all(miri, feature = "kmiri", not(test))))]
             arch: crate::arch::debug::Writer::new(),
         }
     }
