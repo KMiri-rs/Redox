@@ -30,7 +30,11 @@ name = "probe"
 path = "probe.rs"
 """)
     (out / "probe.rs").write_text((root / "tools/probe.rs").read_text())
-    return run("cargo", "run", "--quiet", "--offline", cwd=out)
+    lines = run("cargo", "run", "--quiet", "--offline", cwd=out).splitlines()
+    fields = dict(line.rsplit("=", 1) for line in lines)
+    if not fields or len(fields) != len(lines):
+        raise SystemExit("missing or duplicate ABI fields")
+    return fields
 
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -50,7 +54,11 @@ with tempfile.TemporaryDirectory() as tmp:
     for name, src in [("kernel", root / "syscall"), ("relibc", tmp / "syscall"),
                       ("redoxfs", Path(manifest).parent)]:
         result = probe(src, tmp / name)
-        print(name, result)
-        if reference is not None and reference != result:
+        print(name, len(result), "fields")
+        if reference is None:
+            reference = result
+        elif reference != result:
+            for field in sorted(reference.keys() | result.keys()):
+                if reference.get(field) != result.get(field):
+                    print(f"{field}: kernel={reference.get(field)}, {name}={result.get(field)}")
             raise SystemExit(f"ABI mismatch: {name}")
-        reference = result
