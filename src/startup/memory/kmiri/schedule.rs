@@ -25,20 +25,34 @@ pub(crate) fn idle() -> usize {
     IDLE.load(SeqCst)
 }
 
-pub(super) unsafe fn run() -> ! {
+pub(super) unsafe fn run(args: &super::KernelArgs) -> ! {
     unsafe {
         kern_miri_irq_disable();
         let stack = crate::memory::allocate_p2frame(4, true).unwrap();
         let end = crate::memory::RmmA::phys_to_virt(stack.base()).data()
             + (crate::memory::PAGE_SIZE << 4);
-        let id = kern_miri_context_create(main, 0, end, crate::memory::PAGE_SIZE << 4);
+        let arg = if args.bootstrap_size != 0 {
+            assert!(args
+                .bootstrap_size
+                .is_multiple_of(crate::memory::PAGE_SIZE as u64));
+            alloc::boxed::Box::into_raw(alloc::boxed::Box::new(args.bootstrap())) as usize
+        } else {
+            0
+        };
+        let id = kern_miri_context_create(main, arg, end, crate::memory::PAGE_SIZE << 4);
         IDLE.store(id, SeqCst);
         kern_miri_context_switch(id);
         panic!("boot context resumed")
     }
 }
 
-fn main(_: usize) {
+fn main(arg: usize) {
+    if arg != 0 {
+        // The BSP is the sole recipient of the bootstrap descriptor.
+        let bootstrap =
+            unsafe { alloc::boxed::Box::from_raw(arg as *mut crate::startup::Bootstrap) };
+        crate::startup::kmain(*bootstrap);
+    }
     let mut token = unsafe { CleanLockToken::new() };
     context::init(&mut token);
     assert!(context::try_current().is_some());
@@ -99,6 +113,12 @@ fn start(sp: usize) {
         let entry = (sp as *const extern "C" fn()).read();
         context::switch_finish_hook();
         entry();
+        if context::current()
+            .read(CleanLockToken::new().token())
+            .userspace
+        {
+            super::user::enter()
+        }
         panic!("kernel thread returned")
     }
 }

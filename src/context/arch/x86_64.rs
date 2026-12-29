@@ -117,9 +117,9 @@ impl Context {
         self.set_stack(stack_top as usize);
         #[cfg(all(miri, feature = "kmiri", not(test)))]
         {
-            assert!(!userspace_allowed, "KMiri user return is not connected");
+            let available = self.rsp - (stack.initial_top() as usize - stack.len());
             self.machine_id = Some(unsafe {
-                crate::startup::memory::kmiri::schedule::create(self.rsp, stack.len() - size_of::<usize>())
+                crate::startup::memory::kmiri::schedule::create(self.rsp, available)
             });
         }
     }

@@ -155,6 +155,9 @@ macro_rules! linker_offsets(
                 // MIR has no executable or read-only ELF sections.
                 "KERNEL_OFFSET" | "__text_start" | "__text_end" |
                 "__rodata_start" | "__rodata_end" => 0xffff_ffff_8000_0000,
+                // Synthetic instruction range for the faultable copy shim.
+                "__usercopy_start" => 0xffff_ffff_8000_1000,
+                "__usercopy_end" => 0xffff_ffff_8000_1001,
                 name => panic!("unavailable KMiri linker symbol {name}"),
             }
         }

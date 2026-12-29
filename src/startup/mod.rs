@@ -88,6 +88,9 @@ impl KernelArgs {
     }
 
     pub(crate) fn env(&self) -> &'static [u8] {
+        if self.env_size == 0 {
+            return &[];
+        }
         unsafe {
             slice::from_raw_parts(
                 RmmA::phys_to_virt(PhysicalAddress::new(self.env_base as usize)).data()

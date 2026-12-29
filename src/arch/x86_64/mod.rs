@@ -17,6 +17,9 @@ pub mod misc;
 
 // TODO: Maybe support rewriting relocations (using LD's --emit-relocs) when working with entire
 // functions?
+#[cfg(all(miri, feature = "kmiri", not(test)))]
+pub(crate) use crate::startup::memory::kmiri::user::copy as arch_copy_to_user;
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
 #[unsafe(naked)]
 pub unsafe extern "C" fn arch_copy_to_user(dst: usize, src: usize, len: usize) -> u8 {
     // TODO: spectre_v1
@@ -45,6 +48,6 @@ pub unsafe extern "C" fn arch_copy_to_user(dst: usize, src: usize, len: usize) -
         __usercopy_end:"
     );
 }
-pub use arch_copy_to_user as arch_copy_from_user;
+pub(crate) use arch_copy_to_user as arch_copy_from_user;
 
 pub use alternative::kfx_size;
