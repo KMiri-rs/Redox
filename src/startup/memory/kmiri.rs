@@ -67,7 +67,11 @@ fn miri_start(argc: isize, argv: *const *const u8) -> isize {
             bootstrap_base: table.add(10).read() as u64,
             bootstrap_size: table.add(11).read() as u64,
         };
-        let mut alloc = prepare_allocator(&args, Some(0x100000), None);
+        CurrentRmmArch::set_table(
+            TableKind::Kernel,
+            PhysicalAddress::new(table.add(13).read()),
+        );
+        let mut alloc = init(&args, Some(0x100000), None);
         let frame = alloc.allocate(FrameCount::new(1)).expect("no free frame");
         assert!(frame.data() >= args.kernel_size as usize);
         assert_eq!(frame.data() % PAGE_SIZE, 0);
@@ -76,6 +80,25 @@ fn miri_start(argc: isize, argv: *const *const u8) -> isize {
         ptr.write_volatile(0x524544);
         assert_eq!(ptr.read_volatile(), 0x524544);
         println!("Redox BSP frame OK {:#x}", frame.data());
+        let mut mapper = PageMapper::<CurrentRmmArch, _>::current(TableKind::Kernel, &mut alloc);
+        let alias = VirtualAddress::new(0xffff_c000_0000_0000);
+        assert!(mapper.translate(alias).is_none());
+        mapper
+            .map_phys(alias, frame, PageFlags::new().write(true), 0)
+            .unwrap()
+            .flush();
+        let (phys, flags) = mapper.translate(alias).unwrap();
+        assert_eq!(phys, frame);
+        assert!(flags.has_write());
+        let mapped = alias.data() as *mut usize;
+        assert_eq!(mapped.read_volatile(), 0x524544);
+        mapped.write_volatile(0x4f58);
+        assert_eq!(ptr.read_volatile(), 0x4f58);
+        let (old, _, _, flush) = mapper.unmap_phys(alias).unwrap();
+        flush.flush();
+        assert_eq!(old, frame);
+        assert!(mapper.translate(alias).is_none());
+        println!("Redox BSP mapping OK");
         kern_miri_power_off(0)
     }
 }

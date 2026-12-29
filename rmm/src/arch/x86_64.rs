@@ -41,16 +41,19 @@ impl Arch for X8664Arch {
 
     const PHYS_OFFSET: usize = Self::PAGE_NEGATIVE_MASK + (Self::PAGE_ADDRESS_SIZE >> 1) as usize; // PML4 slot 256 and onwards
 
+    #[cfg(not(all(miri, feature = "kmiri")))]
     #[inline(always)]
     fn invalidate(address: VirtualAddress) {
         unsafe { asm!("invlpg [{0}]", in(reg) address.data()) };
     }
 
+    #[cfg(not(all(miri, feature = "kmiri")))]
     #[inline(always)]
     fn invalidate_all() {
         unsafe { Self::set_table(TableKind::User, Self::table(TableKind::User)) };
     }
 
+    #[cfg(not(all(miri, feature = "kmiri")))]
     #[inline(always)]
     fn table(_table_kind: TableKind) -> PhysicalAddress {
         let address: usize;
@@ -58,9 +61,36 @@ impl Arch for X8664Arch {
         PhysicalAddress::new(address)
     }
 
+    #[cfg(not(all(miri, feature = "kmiri")))]
     #[inline(always)]
     unsafe fn set_table(_table_kind: TableKind, address: PhysicalAddress) {
         unsafe { asm!("mov cr3, {0}", in(reg) address.data()) };
+    }
+
+
+    #[cfg(all(miri, feature = "kmiri"))]
+    fn invalidate(address: VirtualAddress) {
+        unsafe { kern_miri_tlb_flush_addr(address.data()) }
+    }
+
+    #[cfg(all(miri, feature = "kmiri"))]
+    fn invalidate_all() {
+        unsafe { kern_miri_tlb_flush_all(false) }
+    }
+
+    #[cfg(all(miri, feature = "kmiri"))]
+    fn table(_: TableKind) -> PhysicalAddress {
+        PhysicalAddress::new(BSP_ROOT.load(core::sync::atomic::Ordering::Acquire))
+    }
+
+    #[cfg(all(miri, feature = "kmiri"))]
+    unsafe fn set_table(_: TableKind, address: PhysicalAddress) {
+        // Single BSP, before interrupt delivery. Emulate CR3 without PCID.
+        unsafe {
+            kern_miri_set_root_page_table(address.data());
+            BSP_ROOT.store(address.data(), core::sync::atomic::Ordering::Release);
+            kern_miri_tlb_flush_all(false);
+        }
     }
 
     fn virt_is_valid(address: VirtualAddress) -> bool {
@@ -115,4 +145,14 @@ mod tests {
         no(0x1337_8000_0000_0000);
         no(0x0000_8000_0000_0000);
     }
+}
+
+#[cfg(all(miri, feature = "kmiri"))]
+static BSP_ROOT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(all(miri, feature = "kmiri"))]
+unsafe extern "Rust" {
+    fn kern_miri_set_root_page_table(paddr: usize);
+    fn kern_miri_tlb_flush_addr(vaddr: usize);
+    fn kern_miri_tlb_flush_all(global: bool);
 }

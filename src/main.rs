@@ -148,7 +148,15 @@ macro_rules! linker_offsets(
         #[inline(always)]
         #[allow(non_snake_case)]
         pub fn $name() -> usize {
-            unreachable!()
+            #[cfg(test)]
+            unreachable!();
+            #[cfg(not(test))]
+            match stringify!($name) {
+                // MIR has no executable or read-only ELF sections.
+                "KERNEL_OFFSET" | "__text_start" | "__text_end" |
+                "__rodata_start" | "__rodata_end" => 0xffff_ffff_8000_0000,
+                name => panic!("unavailable KMiri linker symbol {name}"),
+            }
         }
         )*
     }
