@@ -18,7 +18,7 @@ use crate::{
     cpu_set::{LogicalCpuId, LogicalCpuSet},
     cpu_stats,
     memory::{
-        allocate_p2frame, allocate_p2frame_with_mask, deallocate_p2frame, Enomem, Frame,
+        allocate_p2frame, allocate_p2frame_with_mask, Enomem, Frame,
         FrameAllocated, RaiiFrame, RmmA, RmmArch, PAGE_SIZE,
     },
     percpu::PercpuBlock,
@@ -620,7 +620,7 @@ impl Drop for Kstack {
             "trying to deallocate a currently running kstack!"
         );
 
-        unsafe { deallocate_p2frame(self.base, 4) }
+        unsafe { crate::memory::deallocate_p2frame(self.base, 4) }
     }
 }
 impl core::fmt::Debug for Kstack {
