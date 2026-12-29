@@ -4,6 +4,8 @@ cd "$(dirname "$0")"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 machine=$PWD/kmiri.toml
+target=()
+subject=(--bin kernel)
 case "${1:-}" in
     user)
         # Redox reads the entry at byte 0x1a. KMiri supplies user events.
@@ -16,15 +18,33 @@ case "${1:-}" in
         markers=("Redox bootstrap OK" "Redox console OK" "Redox user syscalls OK")
         ;;
     boot) markers=("Redox scheduler resume OK" "Redox timer wake OK") ;;
+    topology|psci)
+        target=(--target aarch64-unknown-linux-gnu)
+        machine=$tmp/machine.toml
+        cp kmiri.toml "$machine"
+        # No AP image in these parser tests. An empty range makes boot.rs reject use.
+        cat >>"$machine" <<'ARM'
+__aarch64_ap_trampoline_start = 0x30000
+__aarch64_ap_trampoline_end = 0x30000
+ARM
+        if [[ $1 == topology ]]; then
+            filter=device::cpu::topology::tests::; count=3
+        else
+            filter=device::psci::tests::; count=1
+        fi ;;
+    integer) filter=common::int_like::test; count=1 ;;
+    rmm-x86) subject=(-p rmm --lib); filter=x86_64::tests::is_canonical; count=1 ;;
+    rmm-riscv) subject=(-p rmm --lib); filter=riscv64::; count=3 ;;
+    sigabi) subject=(-p redox_syscall --lib); filter=sigabi::tests::singlethread_mask; count=1 ;;
     memory) filter=startup::memory::; count=2 ;;
     dtb) filter=dtb::tests::; count=12 ;;
     uart) filter=devices::uart_meson::; count=4 ;;
     scheduler) filter=context::switch::tests::test_work_stealing; count=1 ;;
-    *) echo "usage: $0 {memory|dtb|uart|scheduler|boot|user}" >&2; exit 2 ;;
+    *) echo "usage: $0 {integer|memory|dtb|uart|scheduler|topology|psci|rmm-x86|rmm-riscv|sigabi|boot|user}" >&2; exit 2 ;;
 esac
 export MIRIFLAGS="-Zkmiri-toml=$machine -Zmiri-permissive-provenance -Zmiri-tree-borrows -Zmiri-seed=0"
 if [[ -n ${filter:-} ]]; then
-    cargo miri test --bin kernel "$filter" -- --test-threads=1 | tee "$tmp/out"
+    cargo miri test "${target[@]}" "${subject[@]}" "$filter" -- --test-threads=1 | tee "$tmp/out"
     grep -Fq "test result: ok. $count passed; 0 failed; 0 ignored;" "$tmp/out"
 else
     cargo miri run --bin kernel --features kmiri | tee "$tmp/out"
