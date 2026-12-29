@@ -258,7 +258,10 @@ fn run_userspace(token: &mut CleanLockToken) -> ! {
                     interrupt::enable_and_nop();
                 }
                 SwitchResult::AllContextsIdle => {
+                    #[cfg(all(miri, feature = "kmiri", kmiri_program, not(test)))]
+                    memory::kmiri::user::observe_exit(token);
                     // Enable interrupts, then halt CPU (to save power) until the next interrupt is actually fired.
+                    #[cfg(not(all(miri, feature = "kmiri", kmiri_program, not(test))))]
                     interrupt::enable_and_halt();
                 }
             }

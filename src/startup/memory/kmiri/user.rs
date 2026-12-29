@@ -100,6 +100,9 @@ pub(super) fn enter() -> ! {
                     if nr == 0xffff {
                         assert_eq!(position.values[0], (-38isize) as usize);
                         println!("Redox user syscalls OK");
+                        #[cfg(kmiri_program)]
+                        crate::syscall::process::exit_this_context(None, &mut token);
+                        #[cfg(not(kmiri_program))]
                         super::kern_miri_power_off(0)
                     }
                 }
@@ -118,4 +121,35 @@ pub(super) fn enter() -> ! {
             }
         }
     }
+}
+
+#[cfg(kmiri_program)]
+pub(super) fn register() {
+    kmiri_user::start(redox_console::main);
+}
+
+#[cfg(kmiri_program)]
+pub(crate) fn observe_exit(token: &mut CleanLockToken) -> ! {
+    let task = {
+        let contexts = context::contexts(token.downgrade());
+        assert_eq!(contexts.len(), 2);
+        contexts
+            .iter()
+            .find(|task| !context::is_current(&task.0))
+            .unwrap()
+            .clone()
+    };
+    {
+        let child = task.0.read(token.token());
+        assert!(matches!(child.status, context::Status::Dead { excp: None }));
+        assert!(!child.running);
+        assert!(child.addr_space().is_err());
+    }
+    assert!(context::contexts_mut(token.downgrade()).remove(&task));
+    let weak = alloc::sync::Arc::downgrade(&task.0);
+    drop(task);
+    assert!(weak.upgrade().is_none());
+    assert_eq!(context::contexts(token.downgrade()).len(), 1);
+    println!("Redox program exit OK");
+    unsafe { super::kern_miri_power_off(0) }
 }

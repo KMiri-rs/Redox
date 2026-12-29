@@ -7,15 +7,43 @@ machine=$PWD/kmiri.toml
 target=()
 subject=(--bin kernel)
 case "${1:-}" in
-    user)
+    user|program)
         # Redox reads the entry at byte 0x1a. KMiri supplies user events.
         printf 'Redox' >"$tmp/bootstrap"
         printf '\x40\x10' | dd of="$tmp/bootstrap" bs=1 seek=26 conv=notrunc status=none
         truncate -s 4096 "$tmp/bootstrap"
         machine=$tmp/machine.toml
-        cat kmiri.toml kmiri-user.toml >"$machine"
+        cat kmiri.toml >"$machine"
+        if [[ $1 == program ]]; then
+            # Keep the standalone kernel manifest independent of the parent checkout.
+            programs=$(realpath ../user-programs)
+            export KMIRI_PROGRAM="$programs/redox/Cargo.toml"
+            test -f "$KMIRI_PROGRAM"
+            ln -s "$PWD"/{src,build.rs,rmm,syscall,config.toml.example} "$tmp/"
+            cp Cargo.lock "$tmp/"
+            if [[ -f config.toml ]]; then cp config.toml "$tmp/"; fi
+            sed "/^\[dependencies\]/a redox-console = { path = \"$programs/redox\" }\nkmiri-user = { path = \"$programs/kmiri-user\" }" Cargo.toml >"$tmp/Cargo.toml"
+            sed -i "s|path = \"syscall\"|path = \"$PWD/syscall\"|" "$tmp/Cargo.toml"
+            export CARGO_TARGET_DIR="$PWD/target"
+            target=(--manifest-path "$tmp/Cargo.toml" --offline)
+            cat >>"$machine" <<'MAP'
+[[memory_map]]
+base = 0
+len = 0x7000000
+kind = "usable"
+[[memory_map]]
+base = 0x7000000
+len = 0x1000000
+kind = "reserved"
+MAP
+        else
+            cat kmiri-user.toml >>"$machine"
+        fi
         printf '\n[initrd]\nfile = "bootstrap"\n' >>"$machine"
         markers=("Redox bootstrap OK" "Redox console OK" "Redox user syscalls OK")
+        if [[ $1 == program ]]; then
+            markers=("Redox bootstrap OK" "Hello World!" "Redox user syscalls OK" "Redox program exit OK")
+        fi
         ;;
     boot) markers=("Redox scheduler resume OK" "Redox timer wake OK") ;;
     topology|arm-dtb|psci)
@@ -43,14 +71,14 @@ ARM
     dtb) filter=dtb::tests::; count=9 ;;
     uart) filter=devices::uart_meson::; count=1 ;;
     scheduler) filter=context::switch::tests::test_work_stealing; count=1 ;;
-    *) echo "usage: $0 {integer|memory|dtb|uart|scheduler|topology|arm-dtb|psci|rmm-areas|rmm-x86|rmm-riscv|sigabi|boot|user}" >&2; exit 2 ;;
+    *) echo "usage: $0 {integer|memory|dtb|uart|scheduler|topology|arm-dtb|psci|rmm-areas|rmm-x86|rmm-riscv|sigabi|boot|user|program}" >&2; exit 2 ;;
 esac
 export MIRIFLAGS="-Zkmiri-toml=$machine -Zmiri-permissive-provenance -Zmiri-tree-borrows -Zmiri-seed=0"
 if [[ -n ${filter:-} ]]; then
     cargo miri test "${target[@]}" "${subject[@]}" "$filter" -- --test-threads=1 | tee "$tmp/out"
     grep -Fq "test result: ok. $count passed; 0 failed; 0 ignored;" "$tmp/out"
 else
-    cargo miri run --bin kernel --features kmiri | tee "$tmp/out"
+    cargo miri run "${target[@]}" --bin kernel --features kmiri | tee "$tmp/out"
     for marker in "Redox BSP mapping OK" "Redox buddy reuse OK" "Redox heap OK" "${markers[@]}"; do
         grep -Fxq "$marker" "$tmp/out" || { echo "Missing: $marker" >&2; exit 1; }
     done

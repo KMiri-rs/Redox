@@ -132,6 +132,8 @@ fn miri_start(argc: isize, argv: *const *const u8) -> isize {
         assert_eq!(data[1023], 123);
         drop(data);
         println!("Redox heap OK");
+        #[cfg(kmiri_program)]
+        user::register();
         schedule::run(&args)
     }
 }
