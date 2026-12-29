@@ -2,7 +2,6 @@ use crate::{
     arch::{device::cpu::registers::control_regs, interrupt::InterruptStack},
     common::aligned_box::AlignedBox,
     context::context::Kstack,
-    percpu::PercpuBlock,
     syscall::FloatRegisters,
 };
 use core::{mem::offset_of, ptr};
@@ -13,7 +12,7 @@ use syscall::{EnvRegisters, Result};
 pub const KFX_ALIGN: usize = 16;
 
 pub fn new_kfx() -> Result<AlignedBox<[u8], { KFX_ALIGN }>> {
-    let mut kfx = AlignedBox::try_zeroed_slice(crate::arch::kfx_size())?;
+    let kfx = AlignedBox::try_zeroed_slice(crate::arch::kfx_size())?;
     Ok(kfx)
 }
 

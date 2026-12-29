@@ -18,8 +18,9 @@ use {
     rmm::Arch,
 };
 
+#[cfg(target_arch = "x86_64")]
+use crate::arch::interrupt::{self, InterruptStack};
 use crate::{
-    arch::interrupt::{self, InterruptStack},
     cpu_set::LogicalCpuId,
     percpu::PercpuBlock,
     syscall::{error::*, usercopy::UserSliceWo},

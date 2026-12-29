@@ -15,7 +15,7 @@ use crate::{
     cpu_stats::{CpuState, CpuStatsData},
     ipi::{ipi, IpiKind, IpiTarget},
     memory::{RmmA, RmmArch, TableKind},
-    percpu::{self, get_percpu_block, PercpuBlock},
+    percpu::{get_percpu_block, PercpuBlock},
     sync::{
         ArcRwLockWriteGuard, CleanLockToken, LockToken, RwLock, RwLockReadGuard, RwLockWriteGuard,
         L1, L2, L3, L4,
@@ -316,7 +316,7 @@ pub fn spawn(
     token: &mut CleanLockToken,
 ) -> Result<Arc<ContextLock>> {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    let cpu_id = percpu::PercpuBlock::current()
+    let cpu_id = PercpuBlock::current()
         .misc_arch_info
         .apic_id_opt
         .get()

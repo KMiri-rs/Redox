@@ -101,10 +101,10 @@ impl NumaMemory {
     }
 }
 
-pub fn init<A: Arch>(allocator: &mut BumpAllocator<A>) {
+pub fn init<A: Arch>(_allocator: &mut BumpAllocator<A>) {
     #[cfg(target_arch = "x86_64")]
     {
-        crate::acpi::srat::init(allocator, &DOMAIN_NODE_MAP, &NUMA_CPUS, &NUMA_MEMORY);
+        crate::acpi::srat::init(_allocator, &DOMAIN_NODE_MAP, &NUMA_CPUS, &NUMA_MEMORY);
         crate::acpi::slit::init(&DISTANCES);
     }
 }

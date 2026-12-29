@@ -70,7 +70,7 @@ pub(super) fn init(madt: Madt) {
         }
         3 => {
             #[allow(clippy::never_loop)]
-            for gicc in giccs {
+            for _ in giccs {
                 let mut gic_cpu_if = GicV3CpuIf;
                 unsafe { gic_cpu_if.init() };
                 info!("{:#x?}", gic_cpu_if);
