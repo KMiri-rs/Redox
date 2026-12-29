@@ -223,6 +223,10 @@ pub fn allocate_p2frame_complex(
     info.mark_used();
     drop(freelist);
 
+    #[cfg(all(miri, feature = "kmiri", not(test)))]
+    unsafe {
+        crate::startup::memory::kmiri::frames(frame.base(), min_order, true);
+    }
     if must_be_zero {
         unsafe {
             (RmmA::phys_to_virt(frame.base()).data() as *mut u8)
@@ -254,6 +258,10 @@ pub unsafe fn deallocate_p2frame(orig_frame: Frame, order: u32) {
 
     let initial_info = get_page_info(orig_frame)
         .unwrap_or_else(|| panic!("missing PageInfo for {orig_frame:?} being freed"));
+    #[cfg(all(miri, feature = "kmiri", not(test)))]
+    unsafe {
+        crate::startup::memory::kmiri::frames(orig_frame.base(), order, false);
+    }
     initial_info.refcount.store(0, Ordering::Relaxed);
 
     let mut largest_order = order;
