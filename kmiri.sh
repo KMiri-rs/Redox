@@ -79,6 +79,10 @@ if [[ -n ${filter:-} ]]; then
     grep -Fq "test result: ok. $count passed; 0 failed; 0 ignored;" "$tmp/out"
 else
     cargo miri run "${target[@]}" --bin kernel --features kmiri | tee "$tmp/out"
+    if [[ $1 == program ]]; then
+        [[ $(grep -Fxc "Hello World!" "$tmp/out") == 2 ]]
+        [[ $(grep -Fxc "Redox user syscalls OK" "$tmp/out") == 2 ]]
+    fi
     for marker in "Redox BSP mapping OK" "Redox buddy reuse OK" "Redox heap OK" "${markers[@]}"; do
         grep -Fxq "$marker" "$tmp/out" || { echo "Missing: $marker" >&2; exit 1; }
     done

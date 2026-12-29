@@ -129,7 +129,9 @@ pub(super) fn register() {
 }
 
 #[cfg(kmiri_program)]
-pub(crate) fn observe_exit(token: &mut CleanLockToken) -> ! {
+pub(crate) fn observe_exit(token: &mut CleanLockToken) {
+    use core::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    static BASELINE: AtomicUsize = AtomicUsize::new(0);
     let task = {
         let contexts = context::contexts(token.downgrade());
         assert_eq!(contexts.len(), 2);
@@ -143,6 +145,9 @@ pub(crate) fn observe_exit(token: &mut CleanLockToken) -> ! {
         let child = task.0.read(token.token());
         assert!(matches!(child.status, context::Status::Dead { excp: None }));
         assert!(!child.running);
+        assert!(child.queue_key.is_none());
+        assert!(child.wake.is_none());
+        println!("Redox task {} exited normally", child.debug_id);
         assert!(child.addr_space().is_err());
     }
     assert!(context::contexts_mut(token.downgrade()).remove(&task));
@@ -150,6 +155,24 @@ pub(crate) fn observe_exit(token: &mut CleanLockToken) -> ! {
     drop(task);
     assert!(weak.upgrade().is_none());
     assert_eq!(context::contexts(token.downgrade()).len(), 1);
+    let queues = &crate::percpu::PercpuBlock::current().switch_internals;
+    assert!(queues.local_wakeup_list.borrow().is_empty());
+    assert!(queues
+        .ipi_context_wakeup_list
+        .lock(token.token())
+        .is_empty());
+    assert_eq!(context::get_contexts_stats(token)[1], 0);
+    let used = memory::used_frames();
+    println!("Redox frames after exit: {used}");
+    assert_ne!(used, 0);
+    let baseline = BASELINE.swap(used, SeqCst);
+    if baseline == 0 {
+        let next = context::spawn(true, None, crate::startup::userspace_init, token).unwrap();
+        next.write(token.token()).status = context::Status::Runnable;
+        context::wakeup_context(&next, None, &mut token.downgrade());
+        return;
+    }
+    assert_eq!(used, baseline);
     println!("Redox program exit OK");
     unsafe { super::kern_miri_power_off(0) }
 }
