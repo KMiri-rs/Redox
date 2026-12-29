@@ -1,4 +1,5 @@
 [workspace]
+exclude = ["redox-os", "relibc", "redoxfs"]
 resolver = "3"
 
 [package]
