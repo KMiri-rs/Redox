@@ -15,6 +15,11 @@ case "${1:-}" in
         machine=$tmp/machine.toml
         cat kmiri.toml >"$machine"
         if [[ $1 == program ]]; then
+            export REDOX_KMIRI_CASE="${2:-console}"
+            case "$REDOX_KMIRI_CASE" in
+                console|acid/efault|os-test/basic/time/clock_gettime|relibc/sys_mman/mmap|relibc/time/gettimeofday|relibc/unistd/write) ;;
+                *) echo "Unknown Redox program: $REDOX_KMIRI_CASE" >&2; exit 2 ;;
+            esac
             # Keep the standalone kernel manifest independent of the parent checkout.
             programs=$(realpath ../user-programs)
             export KMIRI_PROGRAM="$programs/redox/Cargo.toml"
@@ -42,7 +47,7 @@ MAP
         printf '\n[initrd]\nfile = "bootstrap"\n' >>"$machine"
         markers=("Redox bootstrap OK" "Redox console OK" "Redox user syscalls OK")
         if [[ $1 == program ]]; then
-            markers=("Redox bootstrap OK" "Hello World!" "Redox user syscalls OK" "Redox program exit OK")
+            markers=("Redox bootstrap OK" "Redox user syscalls OK" "Redox program exit OK")
         fi
         ;;
     boot) markers=("Redox scheduler resume OK" "Redox timer wake OK") ;;
@@ -80,7 +85,9 @@ if [[ -n ${filter:-} ]]; then
 else
     cargo miri run "${target[@]}" --bin kernel --features kmiri | tee "$tmp/out"
     if [[ $1 == program ]]; then
-        [[ $(grep -Fxc "Hello World!" "$tmp/out") == 2 ]]
+        if [[ $REDOX_KMIRI_CASE == console || $REDOX_KMIRI_CASE == relibc/unistd/write ]]; then
+            [[ $(grep -Fxc "Hello World!" "$tmp/out") == 2 ]]
+        fi
         [[ $(grep -Fxc "Redox user syscalls OK" "$tmp/out") == 2 ]]
     fi
     for marker in "Redox BSP mapping OK" "Redox buddy reuse OK" "Redox heap OK" "${markers[@]}"; do
