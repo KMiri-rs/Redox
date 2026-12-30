@@ -1,5 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ ${1:-} == program && ${2:-} == scheme/replies ]]; then
+    log=$(realpath -e "${3:?expected the output of redoxfs/kmiri.sh replay}")
+    if [[ $(grep -Fc 'test result: ok. 1 passed; 0 failed;' "$log") != 1 ]]; then
+        echo 'Expected one successful RedoxFS replay' >&2
+        exit 1
+    fi
+    REDOXFS_CQES=$(sed -n 's/^REDOXFS_CQES //p' "$log")
+    [[ $REDOXFS_CQES =~ ^[0-9a-f]{168}$ ]] || {
+        echo 'Expected four RedoxFS completions' >&2; exit 1;
+    }
+    export REDOXFS_CQES
+fi
 cd "$(dirname "$0")"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -17,7 +29,7 @@ case "${1:-}" in
         if [[ $1 == program ]]; then
             export REDOX_KMIRI_CASE="${2:-console}"
             case "$REDOX_KMIRI_CASE" in
-                console|scheme/socket|scheme/ipc|scheme/record|scheme/offsets|scheme/disconnect|acid/efault|os-test/basic/time/clock_gettime|relibc/sys_mman/mmap|relibc/time/gettimeofday|relibc/unistd/write) ;;
+                console|scheme/socket|scheme/ipc|scheme/record|scheme/replies|scheme/offsets|scheme/disconnect|acid/efault|os-test/basic/time/clock_gettime|relibc/sys_mman/mmap|relibc/time/gettimeofday|relibc/unistd/write) ;;
                 *) echo "Unknown Redox program: $REDOX_KMIRI_CASE" >&2; exit 2 ;;
             esac
             # Keep the standalone kernel manifest independent of the parent checkout.
@@ -90,7 +102,7 @@ else
         fi
         clients=0
         case "$REDOX_KMIRI_CASE" in
-            scheme/ipc|scheme/record|scheme/disconnect) clients=1 ;;
+            scheme/ipc|scheme/record|scheme/replies|scheme/disconnect) clients=1 ;;
             scheme/offsets) clients=2 ;;
         esac
         if [[ $REDOX_KMIRI_CASE == scheme/record ]]; then
