@@ -108,45 +108,48 @@ const KERNEL_METADATA_PAGE_COUNT: usize = syscall::KERNEL_METADATA_SIZE / PAGE_S
     }
 };
 
+/// Map the executable pages separately from the initial task's global capabilities.
+pub(crate) fn map_bootstrap_pages(page_count: usize, token: &mut CleanLockToken) {
+    let addr_space = AddrSpace::current().expect("expected user address space");
+    let base = Page::containing_address(VirtualAddress::new(PAGE_SIZE));
+    let flags = MapFlags::MAP_FIXED_NOREPLACE
+        | MapFlags::PROT_EXEC
+        | MapFlags::PROT_READ
+        | MapFlags::PROT_WRITE;
+
+    let page_count = NonZeroUsize::new(page_count).expect("bootstrap contained no pages!");
+
+    let _base_page = {
+        let mut lock_token = token.token();
+        let mut addr_space_lock = addr_space.acquire_write(lock_token.downgrade());
+        addr_space_lock
+            .mmap(
+                &addr_space,
+                Some(base),
+                page_count,
+                flags,
+                None,
+                |page, flags, mapper, flusher| {
+                    let shared = false;
+                    Ok(Grant::zeroed(
+                        PageSpan::new(page, page_count.get()),
+                        flags,
+                        mapper,
+                        flusher,
+                        shared,
+                    )?)
+                },
+            )
+            .expect("Failed to allocate bootstrap pages")
+    };
+}
+
 pub unsafe fn usermode_bootstrap(bootstrap: &Bootstrap, token: &mut CleanLockToken) {
-    assert_ne!(bootstrap.page_count, 0);
+    map_bootstrap_pages(bootstrap.page_count, token);
 
     {
         let addr_space =
             AddrSpace::current().expect("expected bootstrap context to have an address space");
-
-        let base = Page::containing_address(VirtualAddress::new(PAGE_SIZE));
-        let flags = MapFlags::MAP_FIXED_NOREPLACE
-            | MapFlags::PROT_EXEC
-            | MapFlags::PROT_READ
-            | MapFlags::PROT_WRITE;
-
-        let page_count =
-            NonZeroUsize::new(bootstrap.page_count).expect("bootstrap contained no pages!");
-
-        let _base_page = {
-            let mut lock_token = token.token();
-            let mut addr_space_lock = addr_space.acquire_write(lock_token.downgrade());
-            addr_space_lock
-                .mmap(
-                    &addr_space,
-                    Some(base),
-                    page_count,
-                    flags,
-                    None,
-                    |page, flags, mapper, flusher| {
-                        let shared = false;
-                        Ok(Grant::zeroed(
-                            PageSpan::new(page, bootstrap.page_count),
-                            flags,
-                            mapper,
-                            flusher,
-                            shared,
-                        )?)
-                    },
-                )
-                .expect("Failed to allocate bootstrap pages")
-        };
 
         // Insert kernel schemes root capabilities.
         let mut kernel_schemes_infos =
