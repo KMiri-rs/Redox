@@ -70,7 +70,12 @@ MAP
                 sed -i 's/^len = 0x1000000$/len = 0x9000000/' "$machine"
             fi
         else
-            cat kmiri-user.toml >>"$machine"
+            if [[ ${target[1]:-} == aarch64-unknown-linux-gnu ]]; then
+                # The ARM bootstrap also publishes the device tree capability.
+                sed 's/^hex = "0a00000000000000"/hex = "0b00000000000000"/' kmiri-user.toml >>"$machine"
+            else
+                cat kmiri-user.toml >>"$machine"
+            fi
         fi
         printf '\n[initrd]\nfile = "bootstrap"\n' >>"$machine"
         markers=("Redox bootstrap OK" "Redox console OK" "Redox user syscalls OK")
