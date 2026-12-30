@@ -33,7 +33,7 @@ case "${1:-}" in
         if [[ $1 == program ]]; then
             export REDOX_KMIRI_CASE="${2:-console}"
             case "$REDOX_KMIRI_CASE" in
-                console|scheme/socket|scheme/ipc|scheme/live|scheme/live-offsets|scheme/record|scheme/replies|scheme/offsets|scheme/disconnect|acid/efault|os-test/basic/time/clock_gettime|relibc/sys_mman/mmap|relibc/time/gettimeofday|relibc/unistd/pipe|relibc/unistd/write) ;;
+                console|scheme/socket|scheme/ipc|scheme/live|scheme/live-disconnect|scheme/live-offsets|scheme/record|scheme/replies|scheme/offsets|scheme/disconnect|acid/efault|os-test/basic/time/clock_gettime|relibc/sys_mman/mmap|relibc/time/gettimeofday|relibc/unistd/pipe|relibc/unistd/write) ;;
                 *) echo "Unknown Redox program: $REDOX_KMIRI_CASE" >&2; exit 2 ;;
             esac
             # Keep the standalone kernel manifest independent of the parent checkout.
@@ -146,7 +146,7 @@ else
         fi
         clients=0
         case "$REDOX_KMIRI_CASE" in
-            scheme/ipc|scheme/live|scheme/record|scheme/replies|scheme/disconnect) clients=1 ;;
+            scheme/ipc|scheme/live|scheme/live-disconnect|scheme/record|scheme/replies|scheme/disconnect) clients=1 ;;
             scheme/offsets|scheme/live-offsets) clients=2 ;;
         esac
         if [[ $REDOX_KMIRI_CASE == scheme/record ]]; then
