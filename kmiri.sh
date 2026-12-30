@@ -83,6 +83,17 @@ MAP
             markers=("Redox bootstrap OK" "Redox user syscalls OK" "Redox program exit OK")
         fi
         ;;
+    block)
+        machine=$tmp/machine.toml
+        sed '1i cmdline = "block"' kmiri.toml >"$machine"
+        cat >>"$machine" <<'BLOCK'
+[[virtio_blk]]
+base_addr = 0xfeb00000
+irq = 16
+capacity_sectors = 8
+delay = 100000
+BLOCK
+        markers=("Redox block cancellation OK" "Redox block IRQ and IOERR OK" "Redox block DMA released") ;;
     smp)
         machine=$tmp/machine.toml
         cp kmiri.toml "$machine"
@@ -114,7 +125,7 @@ ARM
     dtb) filter=dtb::tests::; count=9 ;;
     uart) filter=devices::uart_meson::; count=1 ;;
     scheduler) filter=context::switch::tests::test_work_stealing; count=1 ;;
-    *) echo "usage: $0 {integer|memory|dtb|uart|scheduler|topology|arm-dtb|psci|rmm-areas|rmm-x86|rmm-riscv|sigabi|smp|arm-boot|arm-user|boot|user|program}" >&2; exit 2 ;;
+    *) echo "usage: $0 {integer|memory|dtb|uart|scheduler|topology|arm-dtb|psci|rmm-areas|rmm-x86|rmm-riscv|sigabi|smp|block|arm-boot|arm-user|boot|user|program}" >&2; exit 2 ;;
 esac
 if [[ ${target[1]:-} == aarch64-unknown-linux-gnu && -z ${filter:-} ]]; then
     if [[ $machine == "$PWD/kmiri.toml" ]]; then

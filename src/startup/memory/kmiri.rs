@@ -137,6 +137,16 @@ fn miri_start(argc: isize, argv: *const *const u8) -> isize {
         assert_eq!(data[1023], 123);
         drop(data);
         println!("Redox heap OK");
+        if table.add(9).read() == 5
+            && slice::from_raw_parts(table.add(8).cast::<*const u8>().read(), 5) == b"block"
+        {
+            assert_eq!(table.add(7).read(), 1);
+            let [base, size, line] = table.add(6).cast::<*const [usize; 3]>().read().read();
+            assert_eq!(line, 16);
+            assert!(size >= 0x104);
+            let reg = crate::memory::map_device_memory(PhysicalAddress::new(base), size);
+            block::run(reg.data());
+        }
         #[cfg(kmiri_program)]
         user::register();
         schedule::run(&args)
@@ -168,6 +178,7 @@ pub(crate) unsafe fn frames(base: PhysicalAddress, order: u32, allocated: bool) 
     }
 }
 
+mod block;
 pub(crate) mod schedule;
 pub(crate) mod smp;
 pub(crate) mod user;
