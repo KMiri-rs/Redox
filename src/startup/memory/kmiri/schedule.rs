@@ -1,11 +1,10 @@
 //! Exercise the Redox run queue with a kernel task and the BSP idle context.
 use crate::{
-    context::{self, Status},
+    context::{self, context::Kstack, Status},
     sync::CleanLockToken,
 };
-use core::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-use crate::context::context::Kstack;
 use alloc::boxed::Box;
+use core::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
 struct Boot {
     stack: Kstack,
@@ -14,7 +13,7 @@ struct Boot {
 
 static TICKS: AtomicUsize = AtomicUsize::new(0);
 static STEP: AtomicUsize = AtomicUsize::new(0);
-static IDLE: AtomicUsize = AtomicUsize::new(usize::MAX);
+static IDLE: [AtomicUsize; 2] = [const { AtomicUsize::new(usize::MAX) }; 2];
 
 unsafe extern "Rust" {
     fn kern_miri_context_create(entry: fn(usize), arg: usize, end: usize, size: usize) -> usize;
@@ -25,22 +24,30 @@ unsafe extern "Rust" {
 }
 
 pub(crate) fn idle() -> usize {
-    IDLE.load(SeqCst)
+    IDLE[super::smp::id().get() as usize].load(SeqCst)
 }
 
 pub(super) unsafe fn run(args: &super::KernelArgs) -> ! {
     unsafe {
         super::irq_disable();
         let stack = Kstack::new(None).unwrap();
-        let end = stack.initial_top() as usize;
-        let size = stack.len();
         let bootstrap = (args.bootstrap_size != 0).then(|| {
-            assert!(args.bootstrap_size.is_multiple_of(crate::memory::PAGE_SIZE as u64));
+            assert!(args
+                .bootstrap_size
+                .is_multiple_of(crate::memory::PAGE_SIZE as u64));
             args.bootstrap()
         });
+        enter_idle(stack, bootstrap)
+    }
+}
+
+pub(super) unsafe fn enter_idle(stack: Kstack, bootstrap: Option<crate::startup::Bootstrap>) -> ! {
+    unsafe {
+        let end = stack.initial_top() as usize;
+        let size = stack.len();
         let arg = Box::into_raw(Box::new(Boot { stack, bootstrap })) as usize;
         let id = kern_miri_context_create(main, arg, end, size);
-        IDLE.store(id, SeqCst);
+        IDLE[super::smp::id().get() as usize].store(id, SeqCst);
         kern_miri_context_switch(id);
         panic!("boot context resumed")
     }
@@ -55,6 +62,9 @@ fn main(arg: usize) {
     let mut token = unsafe { CleanLockToken::new() };
     context::init(&mut token, stack);
     assert!(context::try_current().is_some());
+    if crate::percpu::get_percpu_block(super::smp::AP).is_some() {
+        super::smp::run(&mut token);
+    }
     println!("Redox kmain context OK");
     // The scheduler queues only userspace-capable contexts. The worker stays
     // in its kernel entry while testing blocking and timer wakeups.

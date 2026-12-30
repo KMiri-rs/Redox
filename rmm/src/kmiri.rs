@@ -1,9 +1,10 @@
 //! Privileged paging operations and boot allocation notifications.
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-static BSP_ROOT: AtomicUsize = AtomicUsize::new(0);
+static ROOTS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
 unsafe extern "Rust" {
+    fn kern_miri_current_cpu() -> usize;
     fn kern_miri_set_root_page_table(paddr: usize);
     fn kern_miri_tlb_flush_addr(vaddr: usize);
     fn kern_miri_tlb_flush_all(global: bool);
@@ -12,14 +13,14 @@ unsafe extern "Rust" {
 }
 
 pub(crate) fn root() -> usize {
-    BSP_ROOT.load(Ordering::Acquire)
+    ROOTS[unsafe { kern_miri_current_cpu() }].load(Ordering::Acquire)
 }
 
 pub(crate) unsafe fn install(root: usize) {
-    // Single BSP, interrupts masked. Switching without PCIDs flushes non-global entries.
+    // Interrupts masked. Switching without PCIDs flushes non-global entries.
     unsafe {
         kern_miri_set_root_page_table(root);
-        BSP_ROOT.store(root, Ordering::Release);
+        ROOTS[kern_miri_current_cpu()].store(root, Ordering::Release);
         flush_all();
     }
 }

@@ -118,7 +118,7 @@ fn cpu_count() -> u32 {
 
 /// Publishes the next contiguous logical CPU after its architecture-specific
 /// initialization and handshake have completed.
-#[cfg(any(test, target_arch = "aarch64"))]
+#[cfg(any(test, target_arch = "aarch64", all(miri, feature = "kmiri")))]
 fn publish_cpu(cpu_id: crate::cpu_set::LogicalCpuId) -> bool {
     let expected = cpu_id.get();
     CPU_COUNT

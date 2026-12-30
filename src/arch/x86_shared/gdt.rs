@@ -420,7 +420,7 @@ impl GdtEntry {
 #[cfg(all(not(test), miri, feature = "kmiri"))]
 impl PercpuBlock {
     pub fn current() -> &'static Self {
-        crate::percpu::get_percpu_block(crate::cpu_set::LogicalCpuId::BSP).expect("missing BSP")
+        crate::percpu::get_percpu_block(crate::startup::memory::kmiri::smp::id()).expect("missing CPU block")
     }
 }
 

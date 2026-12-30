@@ -62,6 +62,11 @@ MAP
             markers=("Redox bootstrap OK" "Redox user syscalls OK" "Redox program exit OK")
         fi
         ;;
+    smp)
+        machine=$tmp/machine.toml
+        cp kmiri.toml "$machine"
+        printf '\n[smp]\nnum_cpus = 2\nseed = 0\n' >>"$machine"
+        markers=("Redox SMP handshake OK" "Redox remote wake OK" "Redox TLB ack OK") ;;
     boot) markers=("Redox scheduler resume OK" "Redox timer wake OK") ;;
     topology|arm-dtb|psci)
         target=(--target aarch64-unknown-linux-gnu)
@@ -88,7 +93,7 @@ ARM
     dtb) filter=dtb::tests::; count=9 ;;
     uart) filter=devices::uart_meson::; count=1 ;;
     scheduler) filter=context::switch::tests::test_work_stealing; count=1 ;;
-    *) echo "usage: $0 {integer|memory|dtb|uart|scheduler|topology|arm-dtb|psci|rmm-areas|rmm-x86|rmm-riscv|sigabi|boot|user|program}" >&2; exit 2 ;;
+    *) echo "usage: $0 {integer|memory|dtb|uart|scheduler|topology|arm-dtb|psci|rmm-areas|rmm-x86|rmm-riscv|sigabi|smp|boot|user|program}" >&2; exit 2 ;;
 esac
 export MIRIFLAGS="-Zkmiri-toml=$machine -Zmiri-permissive-provenance -Zmiri-tree-borrows -Zmiri-seed=0"
 if [[ -n ${filter:-} ]]; then

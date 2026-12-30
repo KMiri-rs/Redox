@@ -1,4 +1,4 @@
-//! Single BSP boot probe using KMiri v1 boot information.
+//! Redox boot probe using KMiri v1 boot information.
 use super::*;
 use core::sync::atomic::{AtomicPtr, Ordering};
 use rmm::{FrameAllocator, FrameCount};
@@ -31,7 +31,8 @@ fn miri_start(argc: isize, argv: *const *const u8) -> isize {
         assert_eq!(table.read(), 1);
         assert!(table.add(1).read() >= 14 * size_of::<usize>());
         TX.store(table.add(12).cast::<*mut u8>().read(), Ordering::Release);
-        assert_eq!(table.add(2).read(), 1);
+        let cpus = table.add(2).read();
+        assert!((1..=2).contains(&cpus));
         let count = table.add(5).read();
         assert!((1..512).contains(&count));
         let map = slice::from_raw_parts(table.add(4).cast::<*const [usize; 3]>().read(), count);
@@ -100,14 +101,17 @@ fn miri_start(argc: isize, argv: *const *const u8) -> isize {
         assert!(mapper.translate(alias).is_none());
         println!("Redox BSP mapping OK");
         use crate::{cpu_set::LogicalCpuId, percpu::PercpuBlock};
-        let block = alloc
-            .allocate(FrameCount::new(
-                size_of::<PercpuBlock>().div_ceil(PAGE_SIZE),
-            ))
-            .unwrap();
-        let bsp = CurrentRmmArch::phys_to_virt(block).data() as *mut PercpuBlock;
-        bsp.write(PercpuBlock::init(LogicalCpuId::BSP));
-        crate::percpu::init_tlb_shootdown(LogicalCpuId::BSP, bsp);
+        for cpu in 0..cpus {
+            let id = LogicalCpuId::new(cpu as u32);
+            let block = alloc
+                .allocate(FrameCount::new(
+                    size_of::<PercpuBlock>().div_ceil(PAGE_SIZE),
+                ))
+                .unwrap();
+            let local = CurrentRmmArch::phys_to_virt(block).data() as *mut PercpuBlock;
+            local.write(PercpuBlock::init(id));
+            crate::percpu::init_tlb_shootdown(id, local);
+        }
         crate::numa::init(&mut alloc);
         let regions = crate::memory::init_mm(&mut alloc);
         crate::numa::init_mem(regions.as_ref());
@@ -164,6 +168,7 @@ pub(crate) unsafe fn frames(base: PhysicalAddress, order: u32, allocated: bool) 
 }
 
 pub(crate) mod schedule;
+pub(crate) mod smp;
 pub(crate) mod user;
 
 unsafe extern "Rust" {

@@ -21,6 +21,7 @@ pub enum IpiTarget {
     Other = 3,
 }
 
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
 #[inline(always)]
 pub fn ipi(kind: IpiKind, target: IpiTarget) {
     use crate::arch::device::local_apic::the_local_apic;
@@ -40,6 +41,7 @@ pub fn ipi(kind: IpiKind, target: IpiTarget) {
     unsafe { the_local_apic().set_icr(icr) };
 }
 
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
 #[inline(always)]
 pub fn ipi_single(kind: IpiKind, target: &crate::percpu::PercpuBlock) {
     use crate::arch::device::local_apic::the_local_apic;
@@ -54,3 +56,7 @@ pub fn ipi_single(kind: IpiKind, target: &crate::percpu::PercpuBlock) {
         }
     }
 }
+
+
+#[cfg(all(miri, feature = "kmiri", not(test)))]
+pub use crate::startup::memory::kmiri::smp::{ipi, ipi_single};
