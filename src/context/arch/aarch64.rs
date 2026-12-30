@@ -4,7 +4,9 @@ use crate::{
     context::context::Kstack,
     syscall::FloatRegisters,
 };
-use core::{mem::offset_of, ptr};
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
+use core::mem::offset_of;
+use core::ptr;
 use spin::Once;
 use syscall::{EnvRegisters, Result};
 
@@ -18,6 +20,8 @@ pub fn new_kfx() -> Result<AlignedBox<[u8], { KFX_ALIGN }>> {
 
 #[derive(Clone, Debug)]
 pub struct Context {
+    #[cfg(all(miri, feature = "kmiri", not(test)))]
+    machine_id: Option<usize>,
     elr_el1: usize,
     sp_el0: usize,
     pub(crate) tpidr_el0: usize, /* Pointer to TLS region for this Context               */
@@ -43,6 +47,8 @@ pub struct Context {
 impl Context {
     pub fn new() -> Context {
         Context {
+            #[cfg(all(miri, feature = "kmiri", not(test)))]
+            machine_id: None,
             elr_el1: 0,
             sp_el0: 0,
             tpidr_el0: 0,
@@ -107,6 +113,17 @@ impl Context {
         self.set_context_handle();
 
         self.set_stack(stack_top as usize);
+        #[cfg(all(miri, feature = "kmiri", not(test)))]
+        unsafe {
+            // Keep the entry outside the machine stack and the saved user frame.
+            let slot = stack_top.sub(16).cast::<extern "C" fn()>();
+            slot.write(func);
+            let available = slot as usize - (stack.initial_top() as usize - stack.len());
+            self.machine_id = Some(crate::startup::memory::kmiri::schedule::create(
+                slot as usize,
+                available,
+            ));
+        }
     }
 
     #[allow(unused)]
@@ -204,6 +221,7 @@ pub unsafe fn empty_cr3() -> rmm::PhysicalAddress {
     }
 }
 
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
 #[target_feature(enable = "neon")]
 unsafe extern "C" fn fp_save(float_regs: &mut FloatRegisters) {
     unsafe {
@@ -238,6 +256,7 @@ unsafe extern "C" fn fp_save(float_regs: &mut FloatRegisters) {
     }
 }
 
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
 #[target_feature(enable = "neon")]
 unsafe extern "C" fn fp_load(float_regs: &mut FloatRegisters) {
     unsafe {
@@ -272,6 +291,7 @@ unsafe extern "C" fn fp_load(float_regs: &mut FloatRegisters) {
     }
 }
 
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
 pub unsafe fn switch_to(prev: &mut super::Context, next: &mut super::Context) {
     unsafe {
         fp_save(&mut *(prev.kfx.as_mut_ptr() as *mut FloatRegisters));
@@ -286,6 +306,7 @@ pub unsafe fn switch_to(prev: &mut super::Context, next: &mut super::Context) {
     }
 }
 
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
 #[unsafe(naked)]
 unsafe extern "C" fn switch_to_inner(_prev: &mut Context, _next: &mut Context) {
     core::arch::naked_asm!(
@@ -385,4 +406,11 @@ unsafe extern "C" fn switch_to_inner(_prev: &mut Context, _next: &mut Context) {
 
         switch_hook = sym crate::context::switch_finish_hook,
     );
+}
+
+#[cfg(all(miri, feature = "kmiri", not(test)))]
+pub fn prepare_switch(next: &super::Context) -> usize {
+    next.arch
+        .machine_id
+        .unwrap_or_else(crate::startup::memory::kmiri::schedule::idle)
 }

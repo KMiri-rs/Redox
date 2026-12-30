@@ -1,6 +1,6 @@
-//! x86-64 bootstrap return and faultable user copies.
+//! Bootstrap return and faultable user copies.
 use crate::{
-    arch::interrupt::{syscall::__inner_syscall_instruction, InterruptStack},
+    arch::interrupt::InterruptStack,
     context,
     memory::{self, ArchIntCtx, GenericPfFlags, VirtualAddress},
     sync::CleanLockToken,
@@ -96,13 +96,8 @@ pub(super) fn enter() -> ! {
             (*stack).set_stack_pointer(position.sp);
             match entry.kind {
                 0 => {
-                    let [nr, a, b, c, d, e, f] = entry.words;
-                    let regs = &mut (*stack).scratch;
-                    (
-                        regs.rax, regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9,
-                    ) = (nr, a, b, c, d, e, f);
-                    __inner_syscall_instruction(stack);
-                    position.values[0] = (*stack).scratch.rax;
+                    let nr = entry.words[0];
+                    position.values[0] = crate::arch::dispatch_user_call(stack, entry.words);
                     #[cfg(kmiri_program)]
                     if nr == 0xfffe && redox_console::paired() && !client {
                         assert_eq!(position.values[0], (-38isize) as usize);

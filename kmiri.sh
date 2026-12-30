@@ -17,6 +17,10 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 machine=$PWD/kmiri.toml
 target=()
+if [[ ${1:-} == arm-boot || ${1:-} == arm-user ]]; then
+    target=(--target aarch64-unknown-linux-gnu)
+    set -- "${1#arm-}"
+fi
 subject=(--bin kernel)
 case "${1:-}" in
     user|program)
@@ -105,8 +109,15 @@ ARM
     dtb) filter=dtb::tests::; count=9 ;;
     uart) filter=devices::uart_meson::; count=1 ;;
     scheduler) filter=context::switch::tests::test_work_stealing; count=1 ;;
-    *) echo "usage: $0 {integer|memory|dtb|uart|scheduler|topology|arm-dtb|psci|rmm-areas|rmm-x86|rmm-riscv|sigabi|smp|boot|user|program}" >&2; exit 2 ;;
+    *) echo "usage: $0 {integer|memory|dtb|uart|scheduler|topology|arm-dtb|psci|rmm-areas|rmm-x86|rmm-riscv|sigabi|smp|arm-boot|arm-user|boot|user|program}" >&2; exit 2 ;;
 esac
+if [[ ${target[1]:-} == aarch64-unknown-linux-gnu && -z ${filter:-} ]]; then
+    if [[ $machine == "$PWD/kmiri.toml" ]]; then
+        machine=$tmp/machine.toml
+        cp kmiri.toml "$machine"
+    fi
+    sed -i '/^\[layout\]$/a __aarch64_ap_trampoline_start = 0x30000\n__aarch64_ap_trampoline_end = 0x30000' "$machine"
+fi
 export MIRIFLAGS="-Zkmiri-toml=$machine -Zmiri-permissive-provenance -Zmiri-tree-borrows -Zmiri-seed=0"
 if [[ -n ${filter:-} ]]; then
     cargo miri test "${target[@]}" "${subject[@]}" "$filter" -- --test-threads=1 | tee "$tmp/out"

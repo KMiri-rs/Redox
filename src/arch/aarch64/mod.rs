@@ -33,10 +33,21 @@ pub mod vectors;
 
 pub mod time;
 
+// KMiri supplies a single root with the four-level x86 descriptor format
+// on all 64-bit targets. Real hardware continues to use TTBR0 and TTBR1.
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
 pub use ::rmm::aarch64::AArch64Arch as CurrentRmmArch;
+#[cfg(all(miri, feature = "kmiri", not(test)))]
+pub use ::rmm::x86_64::X8664Arch as CurrentRmmArch;
 
+#[cfg(all(miri, feature = "kmiri", not(test)))]
+pub(crate) use crate::startup::memory::kmiri::user::copy as arch_copy_to_user;
+#[cfg(all(miri, feature = "kmiri", not(test)))]
+pub(crate) use arch_copy_to_user as arch_copy_from_user;
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
 pub use arch_copy_to_user as arch_copy_from_user;
 
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
 #[unsafe(naked)]
 pub unsafe extern "C" fn arch_copy_to_user(dst: usize, src: usize, len: usize) -> u8 {
     // x0, x1, x2
@@ -84,4 +95,20 @@ pub fn current_stack_ptr() -> *mut u8 {
         );
     }
     ret
+}
+
+#[cfg(all(miri, feature = "kmiri", not(test)))]
+pub(crate) unsafe fn dispatch_user_call(
+    stack: *mut interrupt::InterruptStack,
+    words: [usize; 7],
+) -> usize {
+    unsafe {
+        let [nr, a, b, c, d, e, f] = words;
+        let regs = &mut (*stack).scratch;
+        (
+            regs.x8, regs.x0, regs.x1, regs.x2, regs.x3, regs.x4, regs.x5,
+        ) = (nr, a, b, c, d, e, f);
+        interrupt::exception::svc(&mut *stack);
+        (*stack).scratch.x0
+    }
 }

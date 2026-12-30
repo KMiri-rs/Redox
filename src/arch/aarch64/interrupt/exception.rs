@@ -184,18 +184,24 @@ unsafe fn pf_inner(stack: &mut InterruptStack, ty: u8, from: &str) -> bool {
     }
 }
 
+pub(crate) unsafe fn svc(stack: &mut InterruptStack) {
+    unsafe {
+        let scratch = &stack.scratch;
+        let mut token = CleanLockToken::new();
+        let ret = syscall::syscall(
+            scratch.x8, scratch.x0, scratch.x1, scratch.x2, scratch.x3, scratch.x4, scratch.x5,
+            &mut token,
+        );
+        stack.scratch.x0 = ret;
+    }
+}
+
 exception_stack!(synchronous_exception_at_el0, |stack| {
     unsafe {
         let code = exception_code(stack.iret.esr_el1);
         match code {
             0b010101 => {
-                let scratch = &stack.scratch;
-                let mut token = CleanLockToken::new();
-                let ret = syscall::syscall(
-                    scratch.x8, scratch.x0, scratch.x1, scratch.x2, scratch.x3, scratch.x4,
-                    scratch.x5, &mut token,
-                );
-                stack.scratch.x0 = ret;
+                svc(stack);
             }
 
             ty => {

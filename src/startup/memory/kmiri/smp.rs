@@ -29,11 +29,7 @@ pub(crate) fn id() -> LogicalCpuId {
 pub fn ipi(kind: IpiKind, target: IpiTarget) {
     for cpu in 0..crate::cpu_count() {
         let cpu = LogicalCpuId::new(cpu);
-        if match target {
-            IpiTarget::Other => cpu != id(),
-            IpiTarget::Current => cpu == id(),
-            IpiTarget::All => true,
-        } {
+        if target.includes(cpu == id()) {
             ipi_single(kind, crate::percpu::get_percpu_block(cpu).unwrap());
         }
     }

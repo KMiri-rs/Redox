@@ -60,3 +60,14 @@ pub fn ipi_single(kind: IpiKind, target: &crate::percpu::PercpuBlock) {
 
 #[cfg(all(miri, feature = "kmiri", not(test)))]
 pub use crate::startup::memory::kmiri::smp::{ipi, ipi_single};
+
+#[cfg(all(miri, feature = "kmiri", not(test)))]
+impl IpiTarget {
+    pub(crate) fn includes(self, local: bool) -> bool {
+        match self {
+            Self::Other => !local,
+            Self::Current => local,
+            Self::All => true,
+        }
+    }
+}

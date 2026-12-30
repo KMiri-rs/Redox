@@ -134,6 +134,12 @@ pub unsafe fn vhe_present() -> bool {
     }
 }
 
+#[cfg(all(miri, feature = "kmiri", not(test)))]
+pub unsafe fn cntfrq_el0() -> u32 {
+    1_000_000_000
+}
+
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
 pub unsafe fn cntfrq_el0() -> u32 {
     unsafe {
         let ret: usize;
@@ -142,6 +148,12 @@ pub unsafe fn cntfrq_el0() -> u32 {
     }
 }
 
+#[cfg(all(miri, feature = "kmiri", not(test)))]
+pub unsafe fn cntvct_el0() -> u64 {
+    crate::startup::memory::kmiri::time_now() as u64
+}
+
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
 pub unsafe fn cntvct_el0() -> u64 {
     unsafe {
         let ret: u64;
