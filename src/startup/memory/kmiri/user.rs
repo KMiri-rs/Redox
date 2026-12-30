@@ -257,3 +257,17 @@ pub(crate) fn observe_exit(token: &mut CleanLockToken) {
     println!("Redox program exit OK");
     unsafe { super::kern_miri_power_off(0) }
 }
+
+// User-flow locals are private to the interpreter. Never allocate them from
+// the kernel heap. Buffers visible to Redox still have to use user mappings.
+#[cfg(kmiri_service)]
+unsafe extern "Rust" {
+    pub(crate) fn kern_miri_u_active() -> bool;
+    pub(crate) fn kern_miri_u_alloc(size: usize, align: usize) -> *mut u8;
+    pub(crate) fn kern_miri_u_dealloc(ptr: *mut u8, size: usize, align: usize);
+}
+
+#[cfg(kmiri_service)]
+pub(crate) use {
+    kern_miri_u_active as active, kern_miri_u_alloc as alloc, kern_miri_u_dealloc as dealloc,
+};
