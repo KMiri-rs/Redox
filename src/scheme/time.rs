@@ -266,13 +266,7 @@ impl KernelScheme for TimeScheme {
 
                     match (handle.clock, handle.kind) {
                         (_, TimeSchemeKind::Default | TimeSchemeKind::Timer) => {
-                            timeout::register(
-                                GlobalSchemes::Time.scheme_id(),
-                                id,
-                                handle.clock,
-                                time.to_nanos_checked()?,
-                                token,
-                            );
+                            timeout::register(id, handle.clock, time.to_nanos_checked()?, token);
                         }
                         _ => return Err(Error::new(EINVAL)),
                     };
@@ -342,13 +336,7 @@ impl TimerFdHandle {
 
         if let Some([_, value_ns]) = new_times {
             if value_ns > now_ns {
-                timeout::register(
-                    GlobalSchemes::Time.scheme_id(),
-                    id,
-                    self.clock,
-                    value_ns,
-                    token,
-                );
+                timeout::register(id, self.clock, value_ns, token);
             } else if value_ns > 0 {
                 self.expire(id, now_ns, token);
             }
@@ -408,13 +396,7 @@ impl TimerFdHandle {
         };
 
         if let Some(deadline) = next_deadline {
-            timeout::register(
-                GlobalSchemes::Time.scheme_id(),
-                id,
-                self.clock,
-                deadline.get(),
-                token,
-            );
+            timeout::register(id, self.clock, deadline.get(), token);
         }
         self.wait_condition.notify(token);
         event::trigger(

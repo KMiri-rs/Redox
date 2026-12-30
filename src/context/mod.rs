@@ -97,7 +97,6 @@ pub struct RunContextData {
     timers: BTreeSet<(u128, WeakContextRef)>, // (wake, context)
     v: u64,
     total_weight: u64,
-    min_vtime: u64,
 }
 
 impl RunContextData {
@@ -107,7 +106,6 @@ impl RunContextData {
             timers: BTreeSet::new(),
             v: 0,
             total_weight: 0,
-            min_vtime: 0,
         }
     }
     pub fn is_stealable(&self) -> bool {

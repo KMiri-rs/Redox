@@ -1,7 +1,6 @@
 use alloc::collections::VecDeque;
 
 use crate::{
-    scheme::SchemeId,
     sync::{CleanLockToken, LockToken, Mutex, MutexGuard, L0, L1},
     syscall::flag::{CLOCK_MONOTONIC, CLOCK_REALTIME},
     time,
@@ -9,7 +8,6 @@ use crate::{
 
 #[derive(Debug)]
 struct Timeout {
-    pub scheme_id: SchemeId,
     pub event_id: usize,
     pub clock: usize,
     pub time_ns: u128,
@@ -28,16 +26,9 @@ pub fn get_timeout_stat(token: &mut CleanLockToken) -> usize {
     REGISTRY.lock(token.token()).len()
 }
 
-pub fn register(
-    scheme_id: SchemeId,
-    event_id: usize,
-    clock: usize,
-    time_ns: u128,
-    token: &mut CleanLockToken,
-) {
+pub fn register(event_id: usize, clock: usize, time_ns: u128, token: &mut CleanLockToken) {
     let mut registry = registry(token.token());
     registry.push_back(Timeout {
-        scheme_id,
         event_id,
         clock,
         time_ns,
