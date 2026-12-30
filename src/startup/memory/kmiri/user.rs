@@ -82,7 +82,13 @@ pub(super) fn enter() -> ! {
     unsafe {
         position.pc = (*stack).instr_pointer();
         position.sp = (*stack).stack_pointer();
-        assert_eq!(position.pc, 0x1040);
+        #[cfg(kmiri_program)]
+        let client = redox_console::paired() && position.pc == redox_console::CLIENT_PC;
+        #[cfg(not(kmiri_program))]
+        let client = false;
+        if !client {
+            assert_eq!(position.pc, 0x1040);
+        }
         println!("Redox bootstrap OK");
         loop {
             kern_miri_user_step(id, &mut position, &mut entry);
@@ -97,6 +103,11 @@ pub(super) fn enter() -> ! {
                     ) = (nr, a, b, c, d, e, f);
                     __inner_syscall_instruction(stack);
                     position.values[0] = (*stack).scratch.rax;
+                    #[cfg(kmiri_program)]
+                    if nr == 0xfffe && redox_console::paired() && !client {
+                        assert_eq!(position.values[0], (-38isize) as usize);
+                        start_client(&mut token);
+                    }
                     if nr == 0xffff {
                         assert_eq!(position.values[0], (-38isize) as usize);
                         println!("Redox user syscalls OK");
@@ -125,35 +136,79 @@ pub(super) fn enter() -> ! {
 
 #[cfg(kmiri_program)]
 pub(super) fn register() {
+    if redox_console::paired() {
+        kmiri_user::executable(redox_console::client, redox_console::CLIENT_PC);
+    }
     kmiri_user::start(redox_console::main);
+}
+
+#[cfg(kmiri_program)]
+fn start_client(token: &mut CleanLockToken) {
+    use crate::scheme::FileHandle;
+    extern "C" fn client_init() {
+        let mut token = unsafe { CleanLockToken::new() };
+        // Only the initial server owns the scheme creation capability.
+        crate::syscall::process::map_bootstrap_pages(1, &mut token);
+        crate::syscall::usercopy::UserSliceWo::new(0x1000, 1)
+            .unwrap()
+            .copy_from_slice(&[0])
+            .unwrap();
+        let current = context::current();
+        let mut guard = current.write(token.token());
+        let regs = guard.regs_mut().unwrap();
+        regs.init();
+        regs.set_instr_pointer(redox_console::CLIENT_PC);
+    }
+
+    // Only transfer the scheme root. The client has its own mappings and file table.
+    let root = FileHandle::from(2);
+    let file = {
+        let current = context::current();
+        let mut guard = current.read(token.token());
+        let (server, mut inner) = guard.token_split();
+        server.remove_file(root, &mut inner.token()).unwrap()
+    };
+    let client = context::spawn(true, None, client_init, token).unwrap();
+    {
+        let mut guard = client.write(token.token());
+        let (task, mut inner) = guard.token_split();
+        task.files.write(inner.token()).resize(0, 64).unwrap();
+        task.insert_file(root, file, &mut inner.token()).unwrap();
+        task.status = context::Status::Runnable;
+    }
+    context::wakeup_context(&client, None, &mut token.downgrade());
+    println!("Redox scheme client runnable");
 }
 
 #[cfg(kmiri_program)]
 pub(crate) fn observe_exit(token: &mut CleanLockToken) {
     use core::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     static BASELINE: AtomicUsize = AtomicUsize::new(0);
-    let task = {
-        let contexts = context::contexts(token.downgrade());
-        assert_eq!(contexts.len(), 2);
-        contexts
-            .iter()
-            .find(|task| !context::is_current(&task.0))
-            .unwrap()
-            .clone()
-    };
-    {
-        let child = task.0.read(token.token());
-        assert!(matches!(child.status, context::Status::Dead { excp: None }));
-        assert!(!child.running);
-        assert!(child.queue_key.is_none());
-        assert!(child.wake.is_none());
-        println!("Redox task {} exited normally", child.debug_id);
-        assert!(child.addr_space().is_err());
+    let tasks = if redox_console::paired() { 2 } else { 1 };
+    for remaining in (1..=tasks).rev() {
+        let task = {
+            let contexts = context::contexts(token.downgrade());
+            assert_eq!(contexts.len(), remaining + 1);
+            contexts
+                .iter()
+                .find(|task| !context::is_current(&task.0))
+                .unwrap()
+                .clone()
+        };
+        {
+            let child = task.0.read(token.token());
+            assert!(matches!(child.status, context::Status::Dead { excp: None }));
+            assert!(!child.running);
+            assert!(child.queue_key.is_none());
+            assert!(child.wake.is_none());
+            println!("Redox task {} exited normally", child.debug_id);
+            assert!(child.addr_space().is_err());
+        }
+        assert!(context::contexts_mut(token.downgrade()).remove(&task));
+        let weak = alloc::sync::Arc::downgrade(&task.0);
+        drop(task);
+        assert!(weak.upgrade().is_none());
     }
-    assert!(context::contexts_mut(token.downgrade()).remove(&task));
-    let weak = alloc::sync::Arc::downgrade(&task.0);
-    drop(task);
-    assert!(weak.upgrade().is_none());
     assert_eq!(context::contexts(token.downgrade()).len(), 1);
     let queues = &crate::percpu::PercpuBlock::current().switch_internals;
     assert!(queues.local_wakeup_list.borrow().is_empty());
