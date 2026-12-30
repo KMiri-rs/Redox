@@ -162,28 +162,43 @@ fn start_client(last: bool, token: &mut CleanLockToken) {
         regs.set_instr_pointer(redox_console::CLIENT_PC);
     }
 
-    // Only transfer the scheme root. The client has its own mappings and file table.
+    // Pipe endpoints inherit shared descriptions in separate file tables.
     let root = FileHandle::from(2);
-    let file = {
+    let (file, inherited) = {
         let current = context::current();
         let mut guard = current.read(token.token());
         let (server, mut inner) = guard.token_split();
-        if last {
-            server.remove_file(root, &mut inner.token()).unwrap()
+        if redox_console::pipe_case() {
+            let files = server.files.read(inner.token()).try_clone().unwrap();
+            (None, Some(files))
         } else {
-            server.get_file(root, &mut inner.token()).unwrap()
+            let file = if last {
+                server.remove_file(root, &mut inner.token())
+            } else {
+                server.get_file(root, &mut inner.token())
+            };
+            (Some(file.unwrap()), None)
         }
     };
     let client = context::spawn(true, None, client_init, token).unwrap();
     {
         let mut guard = client.write(token.token());
         let (task, mut inner) = guard.token_split();
-        task.files.write(inner.token()).resize(0, 64).unwrap();
-        task.insert_file(root, file, &mut inner.token()).unwrap();
+        if let Some(files) = inherited {
+            *task.files.write(inner.token()) = files;
+        } else {
+            task.files.write(inner.token()).resize(0, 64).unwrap();
+            task.insert_file(root, file.unwrap(), &mut inner.token())
+                .unwrap();
+        }
         task.status = context::Status::Runnable;
     }
     context::wakeup_context(&client, None, &mut token.downgrade());
-    println!("Redox scheme client runnable");
+    if redox_console::pipe_case() {
+        println!("Redox pipe child runnable");
+    } else {
+        println!("Redox scheme client runnable");
+    }
 }
 
 #[cfg(kmiri_program)]
