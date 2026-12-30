@@ -17,7 +17,7 @@ case "${1:-}" in
         if [[ $1 == program ]]; then
             export REDOX_KMIRI_CASE="${2:-console}"
             case "$REDOX_KMIRI_CASE" in
-                console|scheme/socket|scheme/ipc|acid/efault|os-test/basic/time/clock_gettime|relibc/sys_mman/mmap|relibc/time/gettimeofday|relibc/unistd/write) ;;
+                console|scheme/socket|scheme/ipc|scheme/offsets|acid/efault|os-test/basic/time/clock_gettime|relibc/sys_mman/mmap|relibc/time/gettimeofday|relibc/unistd/write) ;;
                 *) echo "Unknown Redox program: $REDOX_KMIRI_CASE" >&2; exit 2 ;;
             esac
             # Keep the standalone kernel manifest independent of the parent checkout.
@@ -88,11 +88,13 @@ else
         if [[ $REDOX_KMIRI_CASE == console || $REDOX_KMIRI_CASE == relibc/unistd/write ]]; then
             [[ $(grep -Fxc "Hello World!" "$tmp/out") == 2 ]]
         fi
-        expected=2
-        if [[ $REDOX_KMIRI_CASE == scheme/ipc ]]; then
-            expected=4
-            [[ $(grep -Fxc "Redox scheme client runnable" "$tmp/out") == 2 ]]
-        fi
+        clients=0
+        case "$REDOX_KMIRI_CASE" in
+            scheme/ipc) clients=1 ;;
+            scheme/offsets) clients=2 ;;
+        esac
+        expected=$((2 * (clients + 1)))
+        [[ $(grep -Fxc "Redox scheme client runnable" "$tmp/out" || true) == "$((2 * clients))" ]]
         [[ $(grep -Fxc "Redox user syscalls OK" "$tmp/out") == "$expected" ]]
     fi
     for marker in "Redox BSP mapping OK" "Redox buddy reuse OK" "Redox heap OK" "${markers[@]}"; do

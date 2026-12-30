@@ -106,7 +106,9 @@ pub(super) fn enter() -> ! {
                     #[cfg(kmiri_program)]
                     if nr == 0xfffe && redox_console::paired() && !client {
                         assert_eq!(position.values[0], (-38isize) as usize);
-                        start_client(&mut token);
+                        for index in 0..redox_console::client_count() {
+                            start_client(index + 1 == redox_console::client_count(), &mut token);
+                        }
                     }
                     if nr == 0xffff {
                         assert_eq!(position.values[0], (-38isize) as usize);
@@ -143,7 +145,7 @@ pub(super) fn register() {
 }
 
 #[cfg(kmiri_program)]
-fn start_client(token: &mut CleanLockToken) {
+fn start_client(last: bool, token: &mut CleanLockToken) {
     use crate::scheme::FileHandle;
     extern "C" fn client_init() {
         let mut token = unsafe { CleanLockToken::new() };
@@ -166,7 +168,11 @@ fn start_client(token: &mut CleanLockToken) {
         let current = context::current();
         let mut guard = current.read(token.token());
         let (server, mut inner) = guard.token_split();
-        server.remove_file(root, &mut inner.token()).unwrap()
+        if last {
+            server.remove_file(root, &mut inner.token()).unwrap()
+        } else {
+            server.get_file(root, &mut inner.token()).unwrap()
+        }
     };
     let client = context::spawn(true, None, client_init, token).unwrap();
     {
@@ -184,7 +190,7 @@ fn start_client(token: &mut CleanLockToken) {
 pub(crate) fn observe_exit(token: &mut CleanLockToken) {
     use core::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     static BASELINE: AtomicUsize = AtomicUsize::new(0);
-    let tasks = if redox_console::paired() { 2 } else { 1 };
+    let tasks = 1 + redox_console::client_count();
     for remaining in (1..=tasks).rev() {
         let task = {
             let contexts = context::contexts(token.downgrade());
