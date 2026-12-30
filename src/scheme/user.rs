@@ -44,6 +44,7 @@ struct States {
     sqes: VecDeque<Sqe>,
     states: Slab<State>,
     is_waiting: bool,
+    disconnected: bool,
 }
 
 pub struct UserInner {
@@ -186,6 +187,7 @@ impl UserInner {
                 sqes: VecDeque::with_capacity(32),
                 states: Slab::with_capacity(32),
                 is_waiting: false,
+                disconnected: false,
             }),
         }
     }
@@ -239,6 +241,11 @@ impl UserInner {
         {
             let mut states_guard = self.states.lock(token.token());
             let (states, mut token) = states_guard.token_split();
+
+            // A call can upgrade its weak reference just before socket removal.
+            if states.disconnected {
+                return Err(Error::new(ENODEV));
+            }
 
             // Limit simultaneous requests to 2^32.
             sqe.tag = u32::try_from(states.states.vacant_key()).map_err(|_| Error::new(EAGAIN))?;
@@ -1334,8 +1341,42 @@ impl UserInner {
         Ok(num_fds)
     }
 
-    pub fn into_drop(self, _token: &mut CleanLockToken) {
-        // TODO?
+    /// Complete outstanding ordinary requests when the last socket closes.
+    pub(super) fn disconnect(&self, token: &mut CleanLockToken) {
+        let mut pending_fds = Vec::new();
+        {
+            let mut guard = self.states.lock(token.token());
+            let (states, mut inner) = guard.token_split();
+            states.disconnected = true;
+            for (_, state) in states.states.iter_mut() {
+                let State::Waiting {
+                    context,
+                    fds,
+                    callee_responsible,
+                    ..
+                } = state
+                else {
+                    continue;
+                };
+                // A killed caller may already have handed its mappings to
+                // the server. Never unmap those in the socket closer's space.
+                if !callee_responsible.is_empty() {
+                    continue;
+                }
+                pending_fds.append(fds);
+                let caller = context.upgrade();
+                *state = State::Responded(Response::Regular(Err(Error::new(ENODEV)), 0, false));
+                if let Some(caller) = caller {
+                    unblock_context(&caller, &mut inner.token().downgrade());
+                }
+            }
+        }
+        // Closing a passed descriptor can in turn call into a scheme.
+        for fd in pending_fds {
+            if let Ok(file) = Arc::try_unwrap(fd) {
+                let _ = file.into_inner().try_close(token);
+            }
+        }
     }
 }
 pub struct CaptureGuard<const READ: bool, const WRITE: bool> {

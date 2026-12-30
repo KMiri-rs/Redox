@@ -268,10 +268,10 @@ impl SchemeList {
         let scheme = handles().write(token.token()).remove(&SchemeId(id));
 
         assert!(scheme.is_some());
-        if let Some(Handle::Scheme(KernelSchemes::User(user))) = scheme
-            && let Some(user) = Arc::into_inner(user.inner)
-        {
-            user.into_drop(token);
+        if let Some(Handle::Scheme(KernelSchemes::User(user))) = scheme {
+            // In-flight calls also own the scheme, so the last socket close
+            // must wake them before the final strong reference can disappear.
+            user.inner.disconnect(token);
         }
     }
 }
