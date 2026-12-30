@@ -68,7 +68,13 @@ fn main() {
     if env::var("REDOX_KMIRI_CASE").is_ok_and(|case| {
         matches!(
             case.as_str(),
-            "scheme/live" | "scheme/live-offsets" | "scheme/live-disconnect"
+            "scheme/live"
+                | "scheme/live-offsets"
+                | "scheme/live-disconnect"
+                | "relibc/fcntl/create"
+                | "relibc/unistd/dup"
+                | "relibc/unistd/fsync"
+                | "relibc/unistd/ftruncate"
         )
     }) && env::var_os("KMIRI_PROGRAM").is_some()
     {
