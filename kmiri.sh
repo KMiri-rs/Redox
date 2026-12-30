@@ -17,9 +17,13 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 machine=$PWD/kmiri.toml
 target=()
-if [[ ${1:-} == arm-boot || ${1:-} == arm-user ]]; then
+if [[ ${1:-} == arm-boot || ${1:-} == arm-user || ${1:-} == arm-console ]]; then
     target=(--target aarch64-unknown-linux-gnu)
-    set -- "${1#arm-}"
+    if [[ $1 == arm-console ]]; then
+        set -- program console
+    else
+        set -- "${1#arm-}"
+    fi
 fi
 subject=(--bin kernel)
 case "${1:-}" in
@@ -55,7 +59,7 @@ case "${1:-}" in
                 sed -i 's/^total_mem_size = .*/total_mem_size = 0x10000000\nuser_stack_size = 0x800000/' "$machine"
             fi
             export CARGO_TARGET_DIR="$PWD/target"
-            target=(--manifest-path "$tmp/Cargo.toml" --offline)
+            target+=(--manifest-path "$tmp/Cargo.toml" --offline)
             cat >>"$machine" <<'MAP'
 [[memory_map]]
 base = 0
@@ -125,7 +129,7 @@ ARM
     dtb) filter=dtb::tests::; count=9 ;;
     uart) filter=devices::uart_meson::; count=1 ;;
     scheduler) filter=context::switch::tests::test_work_stealing; count=1 ;;
-    *) echo "usage: $0 {integer|memory|dtb|uart|scheduler|topology|arm-dtb|psci|rmm-areas|rmm-x86|rmm-riscv|sigabi|smp|block|arm-boot|arm-user|boot|user|program}" >&2; exit 2 ;;
+    *) echo "usage: $0 {integer|memory|dtb|uart|scheduler|topology|arm-dtb|psci|rmm-areas|rmm-x86|rmm-riscv|sigabi|smp|block|arm-boot|arm-user|arm-console|boot|user|program}" >&2; exit 2 ;;
 esac
 if [[ ${target[1]:-} == aarch64-unknown-linux-gnu && -z ${filter:-} ]]; then
     if [[ $machine == "$PWD/kmiri.toml" ]]; then
