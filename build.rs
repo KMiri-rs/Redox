@@ -63,6 +63,14 @@ fn parse_kconfig(arch: &str) -> Option<()> {
 }
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(kmiri_service)");
+    println!("cargo:rerun-if-env-changed=REDOX_KMIRI_CASE");
+    if env::var("REDOX_KMIRI_CASE")
+        .is_ok_and(|case| matches!(case.as_str(), "scheme/live" | "scheme/live-offsets"))
+        && env::var_os("KMIRI_PROGRAM").is_some()
+    {
+        println!("cargo:rustc-cfg=kmiri_service");
+    }
     println!("cargo:rustc-check-cfg=cfg(kmiri_program)");
     println!("cargo:rerun-if-env-changed=KMIRI_PROGRAM");
     if env::var_os("KMIRI_PROGRAM").is_some() {

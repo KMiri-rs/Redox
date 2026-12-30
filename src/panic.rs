@@ -26,7 +26,7 @@ use crate::{
 };
 
 /// Required to handle panics
-#[cfg(not(test))]
+#[cfg(not(any(test, kmiri_service)))]
 #[panic_handler]
 fn panic_handler(info: &PanicInfo) -> ! {
     #[cfg(all(miri, feature = "kmiri"))]

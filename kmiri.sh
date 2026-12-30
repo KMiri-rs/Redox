@@ -29,7 +29,7 @@ case "${1:-}" in
         if [[ $1 == program ]]; then
             export REDOX_KMIRI_CASE="${2:-console}"
             case "$REDOX_KMIRI_CASE" in
-                console|scheme/socket|scheme/ipc|scheme/record|scheme/replies|scheme/offsets|scheme/disconnect|acid/efault|os-test/basic/time/clock_gettime|relibc/sys_mman/mmap|relibc/time/gettimeofday|relibc/unistd/pipe|relibc/unistd/write) ;;
+                console|scheme/socket|scheme/ipc|scheme/live|scheme/live-offsets|scheme/record|scheme/replies|scheme/offsets|scheme/disconnect|acid/efault|os-test/basic/time/clock_gettime|relibc/sys_mman/mmap|relibc/time/gettimeofday|relibc/unistd/pipe|relibc/unistd/write) ;;
                 *) echo "Unknown Redox program: $REDOX_KMIRI_CASE" >&2; exit 2 ;;
             esac
             # Keep the standalone kernel manifest independent of the parent checkout.
@@ -41,6 +41,15 @@ case "${1:-}" in
             if [[ -f config.toml ]]; then cp config.toml "$tmp/"; fi
             sed "/^\[dependencies\]/a redox-console = { path = \"$programs/redox\" }\nkmiri-user = { path = \"$programs/kmiri-user\" }" Cargo.toml >"$tmp/Cargo.toml"
             sed -i "s|path = \"syscall\"|path = \"$PWD/syscall\"|" "$tmp/Cargo.toml"
+            if [[ $REDOX_KMIRI_CASE == scheme/live* ]]; then
+                if [[ -z ${MIRI:-} ]]; then
+                    (cd ../kmiri && cargo build --release --bin miri)
+                    export MIRI=$(realpath ../kmiri/target/release/miri)
+                fi
+                cp redoxfs/Cargo.lock "$tmp/Cargo.lock"
+                sed -i '/^redox-console =/s@/redox"@/redox/live"@; /^redox-console =/s/{ path/{ features = ["live"], path/' "$tmp/Cargo.toml"
+                sed -i 's/^total_mem_size = .*/total_mem_size = 0x10000000\nuser_stack_size = 0x800000/' "$machine"
+            fi
             export CARGO_TARGET_DIR="$PWD/target"
             target=(--manifest-path "$tmp/Cargo.toml" --offline)
             cat >>"$machine" <<'MAP'
@@ -53,6 +62,9 @@ base = 0x7000000
 len = 0x1000000
 kind = "reserved"
 MAP
+            if [[ $REDOX_KMIRI_CASE == scheme/live* ]]; then
+                sed -i 's/^len = 0x1000000$/len = 0x9000000/' "$machine"
+            fi
         else
             cat kmiri-user.toml >>"$machine"
         fi
@@ -107,8 +119,8 @@ else
         fi
         clients=0
         case "$REDOX_KMIRI_CASE" in
-            scheme/ipc|scheme/record|scheme/replies|scheme/disconnect) clients=1 ;;
-            scheme/offsets) clients=2 ;;
+            scheme/ipc|scheme/live|scheme/record|scheme/replies|scheme/disconnect) clients=1 ;;
+            scheme/offsets|scheme/live-offsets) clients=2 ;;
         esac
         if [[ $REDOX_KMIRI_CASE == scheme/record ]]; then
             [[ $(grep -Exc 'SQE [0-9a-f]{138}' "$tmp/out") == 14 ]]

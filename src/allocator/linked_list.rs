@@ -18,9 +18,22 @@ impl Allocator {
     }
 }
 
+// User-flow locals are private to the interpreter. Never allocate them from
+// the kernel heap. Buffers visible to Redox still have to use user mappings.
+#[cfg(kmiri_service)]
+unsafe extern "Rust" {
+    fn kern_miri_u_active() -> bool;
+    fn kern_miri_u_alloc(size: usize, align: usize) -> *mut u8;
+    fn kern_miri_u_dealloc(ptr: *mut u8, size: usize, align: usize);
+}
+
 unsafe impl GlobalAlloc for Allocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         unsafe {
+            #[cfg(kmiri_service)]
+            if kern_miri_u_active() {
+                return kern_miri_u_alloc(layout.size(), layout.align());
+            }
             while let Some(ref mut heap) = *HEAP.lock() {
                 match heap.allocate_first_fit(layout) {
                     Ok(ptr) => {
@@ -50,6 +63,10 @@ unsafe impl GlobalAlloc for Allocator {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         unsafe {
+            #[cfg(kmiri_service)]
+            if kern_miri_u_active() {
+                return kern_miri_u_dealloc(ptr, layout.size(), layout.align());
+            }
             #[cfg(all(miri, feature = "kmiri", not(test)))]
             let ptr = crate::startup::memory::kmiri::object_died(
                 ptr,

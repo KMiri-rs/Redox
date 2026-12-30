@@ -191,6 +191,11 @@ fn start_client(last: bool, token: &mut CleanLockToken) {
             task.insert_file(root, file.unwrap(), &mut inner.token())
                 .unwrap();
         }
+        #[cfg(kmiri_service)]
+        if redox_console::client_count() == 2 {
+            task.euid = if last { 1001 } else { 1000 };
+            task.egid = task.euid;
+        }
         task.status = context::Status::Runnable;
     }
     context::wakeup_context(&client, None, &mut token.downgrade());

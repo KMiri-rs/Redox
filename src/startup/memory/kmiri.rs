@@ -18,6 +18,7 @@ pub(crate) fn console(bytes: &[u8]) {
     }
 }
 
+#[cfg(not(kmiri_service))]
 pub(crate) fn fail(info: &core::panic::PanicInfo<'_>) -> ! {
     println!("Redox panic: {info}");
     unsafe { kern_miri_power_off(2) }
