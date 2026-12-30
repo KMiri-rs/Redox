@@ -1,6 +1,6 @@
 use std::mem::{offset_of, size_of};
 use syscall::{
-    schemev2::{Cqe, CqeOpcode, Opcode, Sqe},
+    schemev2::{Cqe, CqeOpcode, NewFdFlags, Opcode, Sqe},
     *,
 };
 // Include the legacy number deliberately to check the transition between calling conventions.
@@ -35,6 +35,21 @@ fn main() {
         offset_of!(Cqe, result),
         Opcode::Read as usize,
         Opcode::Write as usize,
+        SYS_DUP_INTO,
+        SYS_FCNTL,
+        F_SETFL,
+        O_NONBLOCK,
+        O_CREAT,
+        O_EXCL,
+        O_RDWR,
+        ENODEV as usize,
+        EACCES as usize,
+        EAGAIN as usize,
+        size_of::<NewFdParams>(),
+        offset_of!(NewFdParams, number),
+        offset_of!(NewFdParams, flags),
+        NewFdFlags::POSITIONED.bits(),
+        Opcode::CloseMsg as usize,
         SYS_READ,
         SYS_CALL,
         SYS_FMAP,
