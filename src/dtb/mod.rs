@@ -8,15 +8,12 @@ use crate::startup::memory::{register_memory_region, BootloaderMemoryKind};
 use core::slice;
 #[cfg(dtb)]
 use fdt::properties::interrupts::ExtendedInterrupts;
-use fdt::{
-    properties::{
-        cells::{AddressCells, CellSizes, SizeCells},
-        interrupts::{InterruptCells, InterruptController, InterruptParent},
-        ranges::Ranges,
-        reg::{Reg, RegEntry},
-        Compatible, PHandle, Status,
-    },
-    FdtError,
+use fdt::properties::{
+    cells::{AddressCells, CellSizes, SizeCells},
+    interrupts::{InterruptCells, InterruptController, InterruptParent},
+    ranges::Ranges,
+    reg::{Reg, RegEntry},
+    Compatible, PHandle, Status,
 };
 use rmm::PhysicalAddress;
 use spin::once::Once;
@@ -24,7 +21,8 @@ use spin::once::Once;
 /// Represents the in-memory DTB (DeviceTree) binary.
 pub static DTB_BINARY: Once<&'static [u8]> = Once::new();
 
-pub fn global_dtb() -> Option<Result<Fdt<'static>, FdtError>> {
+#[cfg(target_arch = "riscv64")]
+pub fn global_dtb() -> Option<Result<Fdt<'static>, fdt::FdtError>> {
     let dtb = *DTB_BINARY.get()?;
     let data32 = unsafe { slice::from_raw_parts(dtb.as_ptr() as *const u32, dtb.len() / 4) };
     Some(fdt::Fdt::new(data32))
