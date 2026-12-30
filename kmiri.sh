@@ -62,6 +62,10 @@ case "${1:-}" in
                 sed -i '/^redox-console =/s@/redox"@/redox/live"@; /^redox-console =/s/{ path/{ features = ["live"], path/' "$tmp/Cargo.toml"
                 sed -i 's/^total_mem_size = .*/total_mem_size = 0x10000000\nuser_stack_size = 0x800000/' "$machine"
             fi
+            if [[ ${REDOX_LIBC_MODE:-} == original ]]; then
+                python3 relibc/kmiri/prepare.py "$tmp" "$live"
+                export RELIBC_COMMIT_HASH=$(git -C relibc rev-parse HEAD)
+            fi
             export CARGO_TARGET_DIR="$PWD/target"
             target+=(--manifest-path "$tmp/Cargo.toml" --offline)
             cat >>"$machine" <<'MAP'

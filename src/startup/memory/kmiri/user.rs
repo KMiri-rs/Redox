@@ -159,6 +159,7 @@ fn start_client(last: bool, token: &mut CleanLockToken) {
 
     // Pipe endpoints inherit shared descriptions in separate file tables.
     let root = FileHandle::from(2);
+    let mut capabilities = alloc::vec::Vec::new();
     let (file, inherited) = {
         let current = context::current();
         let mut guard = current.read(token.token());
@@ -167,6 +168,14 @@ fn start_client(last: bool, token: &mut CleanLockToken) {
             let files = server.files.read(inner.token()).try_clone().unwrap();
             (None, Some(files))
         } else {
+            // The libc client obtains its own binary file table via proc.
+            // Only these roots cross the boundary, never the scheme manager.
+            if redox_console::ORIGINAL_LIBC {
+                for scheme in [syscall::GlobalSchemes::Proc, syscall::GlobalSchemes::Debug] {
+                    let id = FileHandle::from(syscall::UPPER_FDTBL_TAG | scheme as usize);
+                    capabilities.push((id, server.get_file(id, &mut inner.token()).unwrap()));
+                }
+            }
             let file = if last {
                 server.remove_file(root, &mut inner.token())
             } else {
@@ -183,6 +192,15 @@ fn start_client(last: bool, token: &mut CleanLockToken) {
             *task.files.write(inner.token()) = files;
         } else {
             task.files.write(inner.token()).resize(0, 64).unwrap();
+            if !capabilities.is_empty() {
+                task.files
+                    .write(inner.token())
+                    .resize(syscall::UPPER_FDTBL_TAG, 64)
+                    .unwrap();
+                for (id, cap) in capabilities {
+                    task.insert_file(id, cap, &mut inner.token()).unwrap();
+                }
+            }
             task.insert_file(root, file.unwrap(), &mut inner.token())
                 .unwrap();
         }
@@ -255,14 +273,14 @@ pub(crate) fn observe_exit(token: &mut CleanLockToken) {
 
 // User-flow locals are private to the interpreter. Never allocate them from
 // the kernel heap. Buffers visible to Redox still have to use user mappings.
-#[cfg(kmiri_service)]
+#[cfg(kmiri_program)]
 unsafe extern "Rust" {
     pub(crate) fn kern_miri_u_active() -> bool;
     pub(crate) fn kern_miri_u_alloc(size: usize, align: usize) -> *mut u8;
     pub(crate) fn kern_miri_u_dealloc(ptr: *mut u8, size: usize, align: usize);
 }
 
-#[cfg(kmiri_service)]
+#[cfg(kmiri_program)]
 pub(crate) use {
     kern_miri_u_active as active, kern_miri_u_alloc as alloc, kern_miri_u_dealloc as dealloc,
 };

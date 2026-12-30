@@ -18,13 +18,13 @@ impl Allocator {
     }
 }
 
-#[cfg(kmiri_service)]
+#[cfg(kmiri_program)]
 use crate::startup::memory::kmiri::user;
 
 unsafe impl GlobalAlloc for Allocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         unsafe {
-            #[cfg(kmiri_service)]
+            #[cfg(kmiri_program)]
             if user::active() {
                 return user::alloc(layout.size(), layout.align());
             }
@@ -57,7 +57,7 @@ unsafe impl GlobalAlloc for Allocator {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         unsafe {
-            #[cfg(kmiri_service)]
+            #[cfg(kmiri_program)]
             if user::active() {
                 return user::dealloc(ptr, layout.size(), layout.align());
             }
