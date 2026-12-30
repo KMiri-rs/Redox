@@ -2911,7 +2911,9 @@ impl<'a> PageFaultCtx<'a> {
             let context_lock = Arc::clone(&*crate::context::current());
             context_lock
                 .write(token.token())
-                .hard_block(HardBlockedReason::AwaitingMmap { file_ref });
+                .hard_block(HardBlockedReason::AwaitingMmap {
+                    _file_ref: file_ref,
+                });
 
             super::switch(token);
 

@@ -74,7 +74,8 @@ pub enum HardBlockedReason {
     /// "SIGSTOP", only procmgr is allowed to switch contexts this state
     Stopped,
     AwaitingMmap {
-        file_ref: GrantFileRef,
+        // Hold the backing file until the fault is resolved.
+        _file_ref: GrantFileRef,
     },
     // TODO: PageFaultOom?
     NotYetStarted,
@@ -1104,32 +1105,22 @@ impl RadixFdTbl {
     }
 
     pub fn get(&self, handle: usize) -> Option<&FileDescriptor> {
-        if handle >= self.allocated_size {
-            return None;
-        }
-        self.root
-            .as_deref()?
-            .get(handle, self.root_shift())?
-            .as_ref()
+        self.get_slot(handle)?.as_ref()
     }
 
     pub fn get_mut(&mut self, handle: usize) -> Option<&mut FileDescriptor> {
-        if handle >= self.allocated_size {
-            return None;
-        }
-        let shift = self.root_shift();
-        self.root.as_deref_mut()?.get_mut(handle, shift)?.as_mut()
+        self.get_slot_mut(handle)?.as_mut()
     }
 
     pub fn get_slot(&self, handle: usize) -> Option<&Option<FileDescriptor>> {
-        if handle >= self.allocated_size {
+        if handle >= self.allocated_size() {
             return None;
         }
         self.root.as_deref()?.get(handle, self.root_shift())
     }
 
     pub fn get_slot_mut(&mut self, handle: usize) -> Option<&mut Option<FileDescriptor>> {
-        if handle >= self.allocated_size {
+        if handle >= self.allocated_size() {
             return None;
         }
         let shift = self.root_shift();
