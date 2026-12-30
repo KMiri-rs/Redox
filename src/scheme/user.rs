@@ -1389,6 +1389,23 @@ pub struct CaptureGuard<const READ: bool, const WRITE: bool> {
     tail: CopyInfo<READ, WRITE>,
     addrsp: Option<Arc<AddrSpaceWrapper>>,
 }
+impl CaptureGuard<false, true> {
+    // Only the partial pages are copied back. Full pages were mapped directly.
+    // Preserve the unread suffix, including the entire buffer on EOF or error.
+    fn limit_readback(&mut self, count: usize) {
+        let limit = |dst: UserSlice<true, true>, n: usize| {
+            if n == 0 { None } else { dst.limit(n.min(dst.len())) }
+        };
+        if let Some(head) = self.head.dst {
+            self.head.dst = limit(head, count);
+        }
+        if let Some(tail) = self.tail.dst {
+            let start = self.len - tail.len();
+            self.tail.dst = limit(tail, count.saturating_sub(start));
+        }
+    }
+}
+
 impl<const READ: bool, const WRITE: bool> CaptureGuard<READ, WRITE> {
     fn base(&self) -> usize {
         self.base
@@ -1827,8 +1844,9 @@ impl KernelScheme for UserScheme {
                 address.span(),
                 token,
                 DEF_ALLOW_DIRECT_SWITCH,
-            )?
-            .into_regular();
+            )
+            .and_then(Response::into_regular);
+        address.limit_readback(result.as_ref().copied().unwrap_or(0));
         address.release(token)?;
 
         result
