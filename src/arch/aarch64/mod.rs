@@ -84,6 +84,10 @@ pub fn kfx_size() -> usize {
     KFX_SIZE
 }
 
+#[cfg(all(miri, feature = "kmiri", not(test)))]
+pub use crate::startup::memory::kmiri::schedule::current_stack_ptr;
+
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
 #[inline]
 pub fn current_stack_ptr() -> *mut u8 {
     let ret: *mut u8;

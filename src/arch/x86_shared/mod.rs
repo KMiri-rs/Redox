@@ -42,11 +42,7 @@ pub mod flags {
 }
 
 #[cfg(all(miri, feature = "kmiri", not(test)))]
-pub fn current_stack_ptr() -> *mut u8 {
-    // Kstack::drop only compares addresses. A local is in the active KMiri stack.
-    let marker = 0u8;
-    core::ptr::without_provenance_mut((&raw const marker).addr())
-}
+pub use crate::startup::memory::kmiri::schedule::current_stack_ptr;
 
 #[cfg(not(all(miri, feature = "kmiri", not(test))))]
 #[inline]

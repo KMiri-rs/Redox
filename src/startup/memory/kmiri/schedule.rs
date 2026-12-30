@@ -150,3 +150,9 @@ fn timer(kind: u32, _: u32) {
         context::switch::tick(&mut CleanLockToken::new());
     }
 }
+
+pub fn current_stack_ptr() -> *mut u8 {
+    // Kstack::drop only compares addresses. A local is in the active KMiri stack.
+    let marker = 0u8;
+    core::ptr::without_provenance_mut((&raw const marker).addr())
+}
