@@ -1,6 +1,12 @@
 use super::device::{hpet, pit};
 use crate::sync::CleanLockToken;
 
+#[cfg(all(miri, feature = "kmiri", not(test)))]
+pub fn monotonic_absolute(_: &mut CleanLockToken) -> u128 {
+    crate::startup::memory::kmiri::time_now()
+}
+
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
 pub fn monotonic_absolute(token: &mut CleanLockToken) -> u128 {
     // The paravirtualized TSC is already guaranteed to be monotonic, and thus doesn't need to be
     // readjusted.

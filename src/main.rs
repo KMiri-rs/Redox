@@ -4,7 +4,7 @@
 //! provides Unix-like syscalls for primarily Rust applications
 
 #![feature(int_roundings)]
-#![cfg_attr(dtb, feature(iter_next_chunk))]
+#![cfg_attr(target_arch = "riscv64", feature(iter_next_chunk))]
 #![feature(sync_unsafe_cell)]
 #![feature(btree_cursors)]
 #![cfg_attr(not(test), no_std)]
@@ -97,7 +97,8 @@ mod syscall;
 /// Time
 mod time;
 
-#[cfg_attr(not(test), global_allocator)]
+#[cfg(not(test))]
+#[global_allocator]
 static ALLOCATOR: allocator::Allocator = allocator::Allocator;
 
 /// Get the current CPU's scheduling ID
@@ -117,6 +118,7 @@ fn cpu_count() -> u32 {
 
 /// Publishes the next contiguous logical CPU after its architecture-specific
 /// initialization and handshake have completed.
+#[cfg(any(test, target_arch = "aarch64", all(miri, feature = "kmiri")))]
 fn publish_cpu(cpu_id: crate::cpu_set::LogicalCpuId) -> bool {
     let expected = cpu_id.get();
     CPU_COUNT
@@ -124,7 +126,7 @@ fn publish_cpu(cpu_id: crate::cpu_set::LogicalCpuId) -> bool {
         .is_ok()
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, all(miri, feature = "kmiri"))))]
 macro_rules! linker_offsets(
     ($($name:ident),*) => {
         $(
@@ -141,14 +143,25 @@ macro_rules! linker_offsets(
     }
 );
 
-#[cfg(test)]
+#[cfg(any(test, all(miri, feature = "kmiri")))]
 macro_rules! linker_offsets(
     ($($name:ident),*) => {
         $(
         #[inline(always)]
         #[allow(non_snake_case)]
         pub fn $name() -> usize {
-            unreachable!()
+            #[cfg(test)]
+            unreachable!();
+            #[cfg(not(test))]
+            match stringify!($name) {
+                // MIR has no executable or read-only ELF sections.
+                "KERNEL_OFFSET" | "__text_start" | "__text_end" |
+                "__rodata_start" | "__rodata_end" => 0xffff_ffff_8000_0000,
+                // Synthetic instruction range for the faultable copy shim.
+                "__usercopy_start" => 0xffff_ffff_8000_1000,
+                "__usercopy_end" => 0xffff_ffff_8000_1001,
+                name => panic!("unavailable KMiri linker symbol {name}"),
+            }
         }
         )*
     }

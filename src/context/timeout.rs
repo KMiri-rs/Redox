@@ -1,22 +1,16 @@
 use alloc::collections::VecDeque;
 
 use crate::{
-    event,
-    scheme::SchemeId,
     sync::{CleanLockToken, LockToken, Mutex, MutexGuard, L0, L1},
-    syscall::{
-        data::TimeSpec,
-        flag::{CLOCK_MONOTONIC, CLOCK_REALTIME, EVENT_READ},
-    },
+    syscall::flag::{CLOCK_MONOTONIC, CLOCK_REALTIME},
     time,
 };
 
 #[derive(Debug)]
 struct Timeout {
-    pub scheme_id: SchemeId,
     pub event_id: usize,
     pub clock: usize,
-    pub time: u128,
+    pub time_ns: u128,
 }
 
 type Registry = VecDeque<Timeout>;
@@ -32,19 +26,12 @@ pub fn get_timeout_stat(token: &mut CleanLockToken) -> usize {
     REGISTRY.lock(token.token()).len()
 }
 
-pub fn register(
-    scheme_id: SchemeId,
-    event_id: usize,
-    clock: usize,
-    time: TimeSpec,
-    token: &mut CleanLockToken,
-) {
+pub fn register(event_id: usize, clock: usize, time_ns: u128, token: &mut CleanLockToken) {
     let mut registry = registry(token.token());
     registry.push_back(Timeout {
-        scheme_id,
         event_id,
         clock,
-        time: time.to_nanos(),
+        time_ns,
     });
 }
 
@@ -58,15 +45,15 @@ pub fn trigger(token: &mut CleanLockToken) {
         let timeout = if i < registry.len() {
             let trigger = match registry[i].clock {
                 CLOCK_MONOTONIC => {
-                    let time = registry[i].time;
+                    let time = registry[i].time_ns;
                     mono >= time
                 }
                 CLOCK_REALTIME => {
-                    let time = registry[i].time;
+                    let time = registry[i].time_ns;
                     real >= time
                 }
                 clock => {
-                    println!("timeout::trigger: unknown clock {}", clock);
+                    warn!("timeout::trigger: unknown clock {}", clock);
                     true
                 }
             };
@@ -81,6 +68,6 @@ pub fn trigger(token: &mut CleanLockToken) {
             break;
         };
         drop(registry);
-        event::trigger(timeout.scheme_id, timeout.event_id, EVENT_READ, token);
+        crate::scheme::time::TimeScheme::on_timeout(timeout.event_id, token);
     }
 }

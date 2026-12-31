@@ -102,7 +102,7 @@ impl EventQueue {
         };
 
         let bytes_copied = buf.copy_common_bytes_from_slice(&event)?;
-        return Ok(bytes_copied);
+        Ok(bytes_copied)
     }
 
     pub fn write(&self, events: &[Event], token: &mut CleanLockToken) -> Result<usize> {
@@ -300,7 +300,8 @@ fn trigger_inner(
         let registry = REGISTRY.read(token.token());
         if let Some(queue_list) = registry.get(&RegKey { scheme, number }) {
             for (queue_key, &queue_flags) in queue_list.iter().skip(*offset) {
-                let common_flags = flags & queue_flags;
+                let always_deliver = EventFlags::EVENT_HUP | EventFlags::EVENT_ERR;
+                let common_flags = flags & (queue_flags | always_deliver);
                 if !common_flags.is_empty() {
                     if matching_keys.len() == matching_keys.inline_size() {
                         full = true;

@@ -8,11 +8,10 @@ use crate::{
     context::{
         context::SyscallFrame,
         file::{FileDescription, FileDescriptor, InternalFlags, KernelSchemeRef},
-        memory::{AddrSpace, Grant, PageSpan},
-        ContextRef,
+        memory::{AddrSpace, AddrSpaceWrapper, Grant, PageSpan},
     },
     event,
-    sync::{CleanLockToken, RwLock},
+    sync::{CleanLockToken, RwLock, RwLockWriteGuard},
     syscall::flag::{EventFlags, O_CREAT, O_RDWR},
 };
 
@@ -35,23 +34,38 @@ use super::usercopy::UserSliceWo;
 ///
 pub fn exit_this_context(excp: Option<syscall::Exception>, token: &mut CleanLockToken) -> ! {
     let context_lock = Arc::clone(&*context::current());
-    let (addrspace_opt, mut close_files) = {
-        let mut context = context_lock.write(token.token());
-        let (context, token) = context.token_split();
-        let close_files = Arc::try_unwrap(mem::take(&mut context.files))
-            .map_or_else(|_| FdTbl::new(), RwLock::into_inner);
-        let addrspace_opt = context.set_addr_space(None, token);
-        drop(mem::replace(&mut context.syscall_head, SyscallFrame::Dummy));
-        drop(mem::replace(&mut context.syscall_tail, SyscallFrame::Dummy));
-        (addrspace_opt, close_files)
-    };
+    let context_files = { exit_context_pre(&mut context_lock.write(token.token())) };
+    exit_context(excp, context_lock, context_files, token);
+    context::switch(token);
+    unreachable!();
+}
 
+/// Prepare the context for exiting. The context address space is taken out so
+/// it will never switch to userspace while [`exit_context`] close fds later.
+pub fn exit_context_pre(
+    context: &mut RwLockWriteGuard<'_, crate::sync::L4, context::Context>,
+) -> (Option<AddrSpaceWrapper>, FdTbl) {
+    let (context, _token) = context.token_split();
+    let close_files = Arc::try_unwrap(mem::take(&mut context.files))
+        .map_or_else(|_| FdTbl::new(), RwLock::into_inner);
+    let addrspace_opt = context
+        .set_addr_space(None)
+        .and_then(|a| Arc::try_unwrap(a).ok());
+    drop(mem::replace(&mut context.syscall_head, SyscallFrame::Dummy));
+    drop(mem::replace(&mut context.syscall_tail, SyscallFrame::Dummy));
+    (addrspace_opt, close_files)
+}
+
+pub fn exit_context(
+    excp: Option<syscall::Exception>,
+    context_lock: Arc<RwLock<crate::sync::L4, context::Context>>,
+    (addrspace_opt, mut close_files): (Option<AddrSpaceWrapper>, FdTbl),
+    token: &mut CleanLockToken,
+) {
     // Files must be closed while context is valid so that messages can be passed
     close_files.force_close_all(token);
     if let Some(addrspace) = addrspace_opt {
-        if let Ok(addrspace) = Arc::try_unwrap(addrspace) {
-            addrspace.into_drop(token);
-        }
+        addrspace.into_drop(token);
     }
     // TODO: Should status == Status::HardBlocked be handled differently?
     let owner = {
@@ -68,19 +82,7 @@ pub fn exit_this_context(excp: Option<syscall::Exception>, token: &mut CleanLock
             token,
         );
     }
-    {
-        let context_ref = ContextRef(context_lock);
-        if !context::contexts_mut(token.downgrade()).remove(&context_ref) {
-            #[cfg(feature = "drop_panic")]
-            {
-                panic!("This context is not in the cpu")
-            }
-        }
-        drop(context_ref);
-    }
     drop(close_files);
-    context::switch(token);
-    unreachable!();
 }
 
 pub fn mprotect(
@@ -106,45 +108,48 @@ const KERNEL_METADATA_PAGE_COUNT: usize = syscall::KERNEL_METADATA_SIZE / PAGE_S
     }
 };
 
+/// Map the executable pages separately from the initial task's global capabilities.
+pub(crate) fn map_bootstrap_pages(page_count: usize, token: &mut CleanLockToken) {
+    let addr_space = AddrSpace::current().expect("expected user address space");
+    let base = Page::containing_address(VirtualAddress::new(PAGE_SIZE));
+    let flags = MapFlags::MAP_FIXED_NOREPLACE
+        | MapFlags::PROT_EXEC
+        | MapFlags::PROT_READ
+        | MapFlags::PROT_WRITE;
+
+    let page_count = NonZeroUsize::new(page_count).expect("bootstrap contained no pages!");
+
+    let _base_page = {
+        let mut lock_token = token.token();
+        let mut addr_space_lock = addr_space.acquire_write(lock_token.downgrade());
+        addr_space_lock
+            .mmap(
+                &addr_space,
+                Some(base),
+                page_count,
+                flags,
+                None,
+                |page, flags, mapper, flusher| {
+                    let shared = false;
+                    Ok(Grant::zeroed(
+                        PageSpan::new(page, page_count.get()),
+                        flags,
+                        mapper,
+                        flusher,
+                        shared,
+                    )?)
+                },
+            )
+            .expect("Failed to allocate bootstrap pages")
+    };
+}
+
 pub unsafe fn usermode_bootstrap(bootstrap: &Bootstrap, token: &mut CleanLockToken) {
-    assert_ne!(bootstrap.page_count, 0);
+    map_bootstrap_pages(bootstrap.page_count, token);
 
     {
         let addr_space =
             AddrSpace::current().expect("expected bootstrap context to have an address space");
-
-        let base = Page::containing_address(VirtualAddress::new(PAGE_SIZE));
-        let flags = MapFlags::MAP_FIXED_NOREPLACE
-            | MapFlags::PROT_EXEC
-            | MapFlags::PROT_READ
-            | MapFlags::PROT_WRITE;
-
-        let page_count =
-            NonZeroUsize::new(bootstrap.page_count).expect("bootstrap contained no pages!");
-
-        let _base_page = {
-            let mut lock_token = token.token();
-            let mut addr_space_lock = addr_space.acquire_write(lock_token.downgrade());
-            addr_space_lock
-                .mmap(
-                    &addr_space,
-                    Some(base),
-                    page_count,
-                    flags,
-                    None,
-                    |page, flags, mapper, flusher| {
-                        let shared = false;
-                        Ok(Grant::zeroed(
-                            PageSpan::new(page, bootstrap.page_count),
-                            flags,
-                            mapper,
-                            flusher,
-                            shared,
-                        )?)
-                    },
-                )
-                .expect("Failed to allocate bootstrap pages")
-        };
 
         // Insert kernel schemes root capabilities.
         let mut kernel_schemes_infos =

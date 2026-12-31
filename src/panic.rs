@@ -26,13 +26,17 @@ use crate::{
 };
 
 /// Required to handle panics
-#[cfg(not(test))]
+#[cfg(not(any(test, kmiri_service)))]
 #[panic_handler]
 fn panic_handler(info: &PanicInfo) -> ! {
+    #[cfg(all(miri, feature = "kmiri"))]
+    crate::startup::memory::kmiri::fail(info);
+    #[cfg(not(all(miri, feature = "kmiri")))]
     panic_handler_inner(info)
 }
 
 #[cfg_attr(test, expect(dead_code))]
+#[cfg_attr(all(miri, feature = "kmiri", not(test)), expect(dead_code))]
 fn panic_handler_inner(info: &PanicInfo) -> ! {
     println!("KERNEL PANIC: {}", info);
 

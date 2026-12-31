@@ -203,28 +203,13 @@ pub unsafe fn pcr() -> *mut ProcessorControlRegion {
     }
 }
 
-#[cfg(feature = "pti")]
 pub unsafe fn set_tss_stack(pcr: *mut ProcessorControlRegion, stack: usize) {
-    use super::pti::{PTI_CONTEXT_STACK, PTI_CPU_STACK};
+    // Invariant: except during early kernel initialization, all kernel stacks must be naturally
+    // aligned (64 KiB).
 
-    #[cfg(target_arch = "x86")]
-    unsafe {
-        core::ptr::addr_of_mut!((*pcr).tss.ss0).write((GDT_KERNEL_DATA << 3) as u16);
-        core::ptr::addr_of_mut!((*pcr).tss.esp0)
-            .write((PTI_CPU_STACK.as_ptr() as usize + PTI_CPU_STACK.len()) as u32);
-    }
+    // TODO: downgrade to debug_assert_eq
+    assert_eq!(stack % (PAGE_SIZE << 4), 0);
 
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        core::ptr::addr_of_mut!((*pcr).tss.rsp[0])
-            .write_unaligned((PTI_CPU_STACK.as_ptr() as usize + PTI_CPU_STACK.len()) as u64);
-    }
-
-    unsafe { PTI_CONTEXT_STACK = stack };
-}
-
-#[cfg(not(feature = "pti"))]
-pub unsafe fn set_tss_stack(pcr: *mut ProcessorControlRegion, stack: usize) {
     #[cfg(target_arch = "x86")]
     unsafe {
         core::ptr::addr_of_mut!((*pcr).tss.ss0).write((GDT_KERNEL_DATA << 3) as u16);
@@ -255,7 +240,7 @@ pub unsafe fn set_userspace_io_allowed(pcr: *mut ProcessorControlRegion, allowed
 }
 
 #[cold]
-fn init_pcr(pcr: &mut ProcessorControlRegion, stack_end: usize) {
+fn init_pcr(pcr: &mut ProcessorControlRegion, _stack_end: usize) {
     pcr.self_ref = pcr as *mut _;
 
     // Setup the GDT.
@@ -291,9 +276,15 @@ fn init_pcr(pcr: &mut ProcessorControlRegion, stack_end: usize) {
         }
     }
 
-    // Set the stack pointer to use when coming back from userspace.
+    // The kernel can only enter userspace after such a context has been configured, and coming
+    // from userspace is a prerequisite for using the TSS stack pointer (otherwise the CPU uses the
+    // IST or existing stack).
+    //
+    // Since the TSS stack pointer is always set in context::arch::switch_to, we can safely set it
+    // to 0 here, resulting in a double-fault if userspace was somehow entered without updating the
+    // TSS value.
     unsafe {
-        set_tss_stack(pcr, stack_end);
+        set_tss_stack(pcr, 0);
     }
 }
 
@@ -426,7 +417,14 @@ impl GdtEntry {
     }
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), miri, feature = "kmiri"))]
+impl PercpuBlock {
+    pub fn current() -> &'static Self {
+        crate::percpu::get_percpu_block(crate::startup::memory::kmiri::smp::id()).expect("missing CPU block")
+    }
+}
+
+#[cfg(not(any(test, all(miri, feature = "kmiri"))))]
 impl PercpuBlock {
     pub fn current() -> &'static Self {
         unsafe { &*core::ptr::addr_of!((*pcr()).percpu) }

@@ -1,4 +1,6 @@
-use core::{arch::asm, num::NonZeroU8};
+#[cfg(not(all(miri, feature = "kmiri")))]
+use core::arch::asm;
+use core::num::NonZeroU8;
 
 use crate::{Arch, PhysicalAddress, TableKind, VirtualAddress};
 
@@ -41,16 +43,19 @@ impl Arch for X8664Arch {
 
     const PHYS_OFFSET: usize = Self::PAGE_NEGATIVE_MASK + (Self::PAGE_ADDRESS_SIZE >> 1) as usize; // PML4 slot 256 and onwards
 
+    #[cfg(not(all(miri, feature = "kmiri")))]
     #[inline(always)]
     fn invalidate(address: VirtualAddress) {
         unsafe { asm!("invlpg [{0}]", in(reg) address.data()) };
     }
 
+    #[cfg(not(all(miri, feature = "kmiri")))]
     #[inline(always)]
     fn invalidate_all() {
         unsafe { Self::set_table(TableKind::User, Self::table(TableKind::User)) };
     }
 
+    #[cfg(not(all(miri, feature = "kmiri")))]
     #[inline(always)]
     fn table(_table_kind: TableKind) -> PhysicalAddress {
         let address: usize;
@@ -58,9 +63,31 @@ impl Arch for X8664Arch {
         PhysicalAddress::new(address)
     }
 
+    #[cfg(not(all(miri, feature = "kmiri")))]
     #[inline(always)]
     unsafe fn set_table(_table_kind: TableKind, address: PhysicalAddress) {
         unsafe { asm!("mov cr3, {0}", in(reg) address.data()) };
+    }
+
+
+    #[cfg(all(miri, feature = "kmiri"))]
+    fn invalidate(address: VirtualAddress) {
+        crate::kmiri::flush(address.data())
+    }
+
+    #[cfg(all(miri, feature = "kmiri"))]
+    fn invalidate_all() {
+        crate::kmiri::flush_all()
+    }
+
+    #[cfg(all(miri, feature = "kmiri"))]
+    fn table(_: TableKind) -> PhysicalAddress {
+        PhysicalAddress::new(crate::kmiri::root())
+    }
+
+    #[cfg(all(miri, feature = "kmiri"))]
+    unsafe fn set_table(_: TableKind, address: PhysicalAddress) {
+        unsafe { crate::kmiri::install(address.data()) }
     }
 
     fn virt_is_valid(address: VirtualAddress) -> bool {
@@ -73,7 +100,9 @@ impl Arch for X8664Arch {
     }
 }
 
-pub use super::x86_shared::*;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub use super::x86_shared::init_pat;
+use super::x86_shared::{PAT_UC_, PAT_WC};
 
 const _: () = {
     assert!(X8664Arch::PAGE_SIZE == 4096);

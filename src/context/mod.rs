@@ -3,28 +3,24 @@
 //! For resources on contexts, please consult [wikipedia](https://en.wikipedia.org/wiki/Context_switch) and  [osdev](https://wiki.osdev.org/Context_Switching)
 
 use alloc::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Weak},
 };
-use core::{cell::Ref, cmp::Reverse, num::NonZeroUsize, ops::Deref, sync::atomic::AtomicUsize};
-use syscall::NumaMemoryPolicy;
+use core::{cell::Ref, cmp::Reverse, num::NonZeroUsize, ops::Deref};
+use syscall::MAX_CPU_COUNT;
 
 use crate::{
-    context::{
-        memory::AddrSpaceWrapper,
-        switch::{BASE_SLICE_TICKS, NANOS_PER_TICK, SCALE, SCHED_PRIO_TO_WEIGHT, TICK_INTERVAL},
-    },
-    cpu_set::{LogicalCpuId, LogicalCpuSet},
-    cpu_stats::CpuStatsData,
+    context::memory::AddrSpaceWrapper,
+    cpu_set::LogicalCpuId,
+    cpu_stats::{CpuState, CpuStatsData},
     ipi::{ipi, IpiKind, IpiTarget},
     memory::{RmmA, RmmArch, TableKind},
     percpu::{get_percpu_block, PercpuBlock},
     sync::{
-        ArcRwLockWriteGuard, CleanLockToken, LockToken, Mutex, MutexGuard, RwLock, RwLockReadGuard,
-        RwLockWriteGuard, L0, L1, L2, L3, L4,
+        ArcRwLockWriteGuard, CleanLockToken, LockToken, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        L1, L2, L3, L4,
     },
     syscall::error::Result,
-    Ordering,
 };
 
 use self::context::Kstack;
@@ -101,7 +97,6 @@ pub struct RunContextData {
     timers: BTreeSet<(u128, WeakContextRef)>, // (wake, context)
     v: u64,
     total_weight: u64,
-    min_vtime: u64,
 }
 
 impl RunContextData {
@@ -111,8 +106,28 @@ impl RunContextData {
             timers: BTreeSet::new(),
             v: 0,
             total_weight: 0,
-            min_vtime: 0,
         }
+    }
+    pub fn is_stealable(&self) -> bool {
+        !self.queue.is_empty()
+    }
+    fn queue_insert(&mut self, k: ContextQueueKey, v: ContextQueueValue) {
+        // it is forbidden to push kmain context
+        /*
+        if let Some(ctx) = v.context_ref.upgrade() {
+            let mut t = unsafe { CleanLockToken::new() };
+            if let Some(g) = ctx.try_read(t.token()) {
+                if !g.userspace {
+                    panic!(
+                        "CPU {} was trying to push {:?} {id}",
+                        crate::cpu_id().get(),
+                        g.name.as_str(),
+                    );
+                }
+            }
+        }
+        */
+        self.queue.insert(k, v);
     }
 }
 
@@ -125,26 +140,22 @@ pub fn contexts(token: LockToken<'_, L1>) -> RwLockReadGuard<'_, L2, BTreeSet<Co
 pub fn contexts_mut(token: LockToken<'_, L1>) -> RwLockWriteGuard<'_, L2, BTreeSet<ContextRef>> {
     CONTEXTS.write(token)
 }
-
 pub fn unblock_context(context_lock: &Arc<ContextLock>, token: &mut LockToken<'_, L3>) -> bool {
-    let cpu_id = {
+    let blocked_to_runnable_on_cpu_id = {
         let mut guard = context_lock.write(token.token());
-        if !guard.unblock_no_ipi() {
-            let guard_runnable = guard.status.is_runnable();
-            let guard_cpu_id = guard.cpu_id;
-            if guard_runnable {
-                // already set to runnable externally
-                drop(guard);
-                wakeup_context(context_lock, guard_cpu_id, token);
-            }
-            return false;
-        }
-        guard.cpu_id
+        let guard_cpu_id = guard.cpu_id;
+
+        guard.unblock_no_ipi().then_some(guard_cpu_id)
     };
 
-    wakeup_context(context_lock, cpu_id, token);
-
-    true
+    if let Some(cpu_id) = blocked_to_runnable_on_cpu_id {
+        // was blocked and became runnable
+        wakeup_context(context_lock, cpu_id, token);
+        true
+    } else {
+        // was already runnable
+        false
+    }
 }
 
 pub fn wakeup_context(
@@ -178,10 +189,12 @@ pub fn wakeup_context(
         .push(weak);
 }
 
-pub fn init(token: &mut CleanLockToken) {
+pub fn init(token: &mut CleanLockToken, kstack: Kstack) {
     let owner = None; // kmain not owned by any fd
-    let mut context = Context::new(owner).expect("failed to create kmain context");
-    context.sched_affinity = LogicalCpuSet::empty();
+    let mut context = Context::new(owner, kstack).expect("failed to create kmain context");
+    (0..MAX_CPU_COUNT)
+        .map(|e| LogicalCpuId::new(e))
+        .for_each(|e| context.sched_affinity.atomic_clear(e));
     context.sched_affinity.atomic_set(crate::cpu_id());
 
     context.name.clear();
@@ -234,7 +247,7 @@ pub fn is_current(context: &Arc<ContextLock>) -> bool {
         .switch_internals
         .current_context_raw()
         .as_ref()
-        .map_or(false, |current| Arc::ptr_eq(current, context))
+        .is_some_and(|current| Arc::ptr_eq(current, context))
 }
 
 #[derive(Clone)]
@@ -300,26 +313,29 @@ pub fn spawn(
     func: extern "C" fn(),
     token: &mut CleanLockToken,
 ) -> Result<Arc<ContextLock>> {
-    let stack = Kstack::new()?;
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    let cpu_id = PercpuBlock::current()
+        .misc_arch_info
+        .apic_id_opt
+        .get()
+        .map(|e| e.get());
 
-    let mut context = Context::new(owner_proc_id)?;
+    #[cfg(all(not(target_arch = "x86"), not(target_arch = "x86_64")))]
+    let cpu_id = None;
 
-    let _ = context.set_addr_space(Some(AddrSpaceWrapper::new()?), token.downgrade());
+    let stack = Kstack::new(cpu_id)?;
+
+    let mut context = Context::new(owner_proc_id, stack)?;
+
+    let _ = context.set_addr_space(Some((AddrSpaceWrapper::new()?, token.downgrade())));
     context
         .arch
-        .setup_initial_call(&stack, func, userspace_allowed);
+        .setup_initial_call(&context.kstack, func, userspace_allowed);
 
-    context.kstack = Some(stack);
     context.userspace = userspace_allowed;
-    context.queue_key = Some(ContextQueueKey {
-        vd: context.vd,
-        rem_slice: Reverse(context.rem_slice),
-        ctxt_id: context.debug_id,
-    });
 
     let context_lock = Arc::new(ContextLock::new(context));
     let context_ref = ContextRef(Arc::clone(&context_lock));
-    let run_ref = WeakContextRef(Arc::downgrade(&context_ref.0));
     contexts_mut(token.downgrade()).insert(context_ref);
 
     Ok(context_lock)
@@ -333,33 +349,6 @@ pub fn spawn(
 /// Because the guard must hold a mutable reference to the `CleanLockToken` to re-enable preemption
 /// in `Drop`, it consumes the token. The `token()` method allows re-borrowing the token for use
 /// within the guard's scope.
-pub struct PreemptGuard<'a> {
-    context: &'a ContextLock,
-    token: &'a mut CleanLockToken,
-}
-
-impl<'a> PreemptGuard<'a> {
-    pub fn new(context: &'a ContextLock, token: &'a mut CleanLockToken) -> PreemptGuard<'a> {
-        context.write(token.token()).preempt_locks += 1;
-        PreemptGuard { context, token }
-    }
-
-    /// Get a mutable reference to the underlying `CleanLockToken`.
-    ///
-    /// This is necessary because the `PreemptGuard` owns the mutable reference to the token
-    /// (to use it in `Drop`), so we cannot use the original `token` variable while the guard exists.
-    pub fn token(&mut self) -> &mut CleanLockToken {
-        self.token
-    }
-}
-
-impl Drop for PreemptGuard<'_> {
-    fn drop(&mut self) {
-        self.context.write(self.token.token()).preempt_locks -= 1;
-    }
-}
-
-/// Variant of PreemptGuard behind a one-level token
 pub struct PreemptGuardL1<'a> {
     context: &'a ContextLock,
     token: &'a mut LockToken<'a, L1>,
@@ -383,45 +372,37 @@ impl Drop for PreemptGuardL1<'_> {
     }
 }
 
-/// Variant of PreemptGuard behind a one-level token
-pub struct PreemptGuardL2<'a> {
-    context: &'a ContextLock,
-    token: &'a mut LockToken<'a, L2>,
-}
-
-impl<'a> PreemptGuardL2<'a> {
-    pub fn new(context: &'a ContextLock, token: &'a mut LockToken<'a, L2>) -> PreemptGuardL2<'a> {
-        context.write(token.token()).preempt_locks += 1;
-        PreemptGuardL2 { context, token }
-    }
-
-    /// Get a mutable reference to the underlying `LockToken<L2>`.
-    pub fn token(&mut self) -> &mut LockToken<'a, L2> {
-        self.token
-    }
-}
-
-impl Drop for PreemptGuardL2<'_> {
-    fn drop(&mut self) {
-        self.context.write(self.token.token()).preempt_locks -= 1;
-    }
-}
-
-pub fn get_contexts_stats(token: &mut CleanLockToken) -> [usize; 5] {
+pub fn get_contexts_stats(token: &mut CleanLockToken) -> [usize; 6] {
     let alive = contexts(token.downgrade()).len();
 
     let mut running = 0;
     let mut switches = 0;
     let mut syscall_switches = 0;
+    let mut idling_cpu = 0;
 
     for percpu in crate::percpu::all_percpu_blocks() {
-        running += percpu.switch_internals.run_queue.lock().queue.len();
+        let queue = percpu.switch_internals.run_queue.lock().queue.len();
+        let is_idle = percpu.stats.get_state() as u8 == CpuState::Idle as u8;
+
+        running += queue + if !is_idle { 1 } else { 0 };
+
         let data = CpuStatsData::from(&percpu.stats);
         switches += data.context_switches as usize;
         syscall_switches += data.syscall_switches as usize;
+
+        if is_idle {
+            idling_cpu += 1;
+        }
     }
 
     let blocked = alive.saturating_sub(running);
 
-    [alive, running, blocked, switches, syscall_switches]
+    [
+        alive,
+        running,
+        blocked,
+        switches,
+        syscall_switches,
+        idling_cpu,
+    ]
 }

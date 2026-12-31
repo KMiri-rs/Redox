@@ -1,10 +1,11 @@
 #![allow(clippy::unwrap_used)] // the build script can panic
 
-use std::{env, path::Path, process::Command};
+use std::{env, fmt::Write, path::Path, process::Command};
 use toml::Table;
 
 fn parse_kconfig(arch: &str) -> Option<()> {
     println!("cargo:rerun-if-changed=config.toml");
+    println!("cargo:rerun-if-changed=config.toml.example");
 
     assert!(Path::new("config.toml.example").try_exists().unwrap());
     if !Path::new("config.toml").try_exists().unwrap() {
@@ -12,30 +13,42 @@ fn parse_kconfig(arch: &str) -> Option<()> {
     }
     let config_str = std::fs::read_to_string("config.toml").unwrap();
     let root: Table = toml::from_str(&config_str).unwrap();
+    let example_str = std::fs::read_to_string("config.toml.example").unwrap();
+    let example: Table = toml::from_str(&example_str).unwrap();
 
-    let altfeatures = root
-        .get("arch")?
-        .as_table()
-        .unwrap()
-        .get(arch)?
-        .as_table()
-        .unwrap()
-        .get("features")?
-        .as_table()
-        .unwrap();
+    let features = |t: &Table| -> Option<Table> {
+        t.get("arch")?
+            .get(arch)?
+            .get("features")?
+            .as_table()
+            .cloned()
+    };
+    let configured = features(&root).unwrap_or_default();
+    let mut altfeatures = features(&example).unwrap_or_default();
+    for (name, value) in &altfeatures {
+        if !configured.contains_key(name) {
+            println!(
+                "cargo:warning=config.toml is missing arch.{arch}.features.{name}, \
+                 using {value} from config.toml.example"
+            );
+        }
+    }
+    altfeatures.extend(configured);
+    if altfeatures.is_empty() {
+        return None;
+    }
 
-    #[expect(clippy::format_collect)] // TODO: remove once version is bumped
-    let features_list = altfeatures
-        .keys()
-        .map(|feat| format!(", {feat:?}"))
-        .collect::<String>();
+    let features_list = altfeatures.keys().fold(String::new(), |mut output, feat| {
+        let _ = write!(output, ", {feat:?}");
+        output
+    });
     println!("cargo::rustc-check-cfg=cfg(cpu_feature_always, values(\"\"{features_list}))");
     println!("cargo::rustc-check-cfg=cfg(cpu_feature_auto, values(\"\"{features_list}))");
     println!("cargo::rustc-check-cfg=cfg(cpu_feature_never, values(\"\"{features_list}))");
 
     let self_modifying = env::var("CARGO_FEATURE_SELF_MODIFYING").is_ok();
 
-    for (name, value) in altfeatures {
+    for (name, value) in &altfeatures {
         let mut choice = value.as_str().unwrap();
         assert!(matches!(choice, "always" | "never" | "auto"));
 
@@ -50,6 +63,28 @@ fn parse_kconfig(arch: &str) -> Option<()> {
 }
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(kmiri_service)");
+    println!("cargo:rerun-if-env-changed=REDOX_KMIRI_CASE");
+    if env::var("REDOX_KMIRI_CASE").is_ok_and(|case| {
+        matches!(
+            case.as_str(),
+            "scheme/live"
+                | "scheme/live-offsets"
+                | "scheme/live-disconnect"
+                | "relibc/fcntl/create"
+                | "relibc/unistd/dup"
+                | "relibc/unistd/fsync"
+                | "relibc/unistd/ftruncate"
+        )
+    }) && env::var_os("KMIRI_PROGRAM").is_some()
+    {
+        println!("cargo:rustc-cfg=kmiri_service");
+    }
+    println!("cargo:rustc-check-cfg=cfg(kmiri_program)");
+    println!("cargo:rerun-if-env-changed=KMIRI_PROGRAM");
+    if env::var_os("KMIRI_PROGRAM").is_some() {
+        println!("cargo:rustc-cfg=kmiri_program");
+    }
     println!("cargo::rustc-env=TARGET={}", env::var("TARGET").unwrap());
     println!("cargo::rustc-check-cfg=cfg(dtb)");
 

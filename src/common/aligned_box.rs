@@ -1,6 +1,10 @@
 use core::alloc::{GlobalAlloc, Layout};
 
 use crate::memory::Enomem;
+#[cfg(not(test))]
+use crate::ALLOCATOR;
+#[cfg(test)]
+use std::alloc::System as ALLOCATOR;
 
 // Necessary because GlobalAlloc::dealloc requires the layout to be the same, and therefore Box
 // cannot be used for increased alignment directly.
@@ -43,7 +47,7 @@ impl<T, const ALIGN: usize> AlignedBox<T, ALIGN> {
     {
         Ok(unsafe {
             let ptr =
-                crate::ALLOCATOR.alloc_zeroed(layout_upgrade_align(Layout::new::<T>(), ALIGN));
+                ALLOCATOR.alloc_zeroed(layout_upgrade_align(Layout::new::<T>(), ALIGN));
             if ptr.is_null() {
                 return Err(Enomem);
             }
@@ -52,14 +56,13 @@ impl<T, const ALIGN: usize> AlignedBox<T, ALIGN> {
     }
 }
 impl<T, const ALIGN: usize> AlignedBox<[T], ALIGN> {
-    #[cfg(not(test))]
     #[inline]
     pub fn try_zeroed_slice(len: usize) -> Result<Self, Enomem>
     where
         T: ValidForZero,
     {
         Ok(unsafe {
-            let ptr = crate::ALLOCATOR.alloc_zeroed(layout_upgrade_align(
+            let ptr = ALLOCATOR.alloc_zeroed(layout_upgrade_align(
                 Layout::array::<T>(len).unwrap(),
                 ALIGN,
             ));
@@ -68,18 +71,6 @@ impl<T, const ALIGN: usize> AlignedBox<[T], ALIGN> {
             }
             Self {
                 inner: core::ptr::slice_from_raw_parts_mut(ptr.cast(), len),
-            }
-        })
-    }
-    #[cfg(test)]
-    pub fn try_zeroed_slice(len: usize) -> Result<Self, Enomem>
-    where
-        T: ValidForZero,
-    {
-        let boxed: &mut [T] = Box::leak(Vec::with_capacity(len).into_boxed_slice());
-        Ok(unsafe {
-            Self {
-                inner: core::ptr::slice_from_raw_parts_mut(core::ptr::from_mut(boxed).cast(), len),
             }
         })
     }
@@ -96,13 +87,12 @@ impl<T: ?Sized, const ALIGN: usize> core::fmt::Debug for AlignedBox<T, ALIGN> {
         )
     }
 }
-#[cfg(not(test))]
 impl<T: ?Sized, const ALIGN: usize> Drop for AlignedBox<T, ALIGN> {
     fn drop(&mut self) {
         unsafe {
             let layout = self.layout();
             core::ptr::drop_in_place(self.inner);
-            crate::ALLOCATOR.dealloc(self.inner.cast(), layout);
+            ALLOCATOR.dealloc(self.inner.cast(), layout);
         }
     }
 }

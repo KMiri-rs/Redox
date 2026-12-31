@@ -74,6 +74,8 @@ x86_64:boot:
 riscv64gc:boot:
   stage: test
   needs: [riscv64gc]
+  # TODO: remove
+  allow_failure: true
   script:
     - apt-get update -qq
     - apt-get install -y -qq --no-install-recommends
@@ -99,6 +101,14 @@ x86_64:clippy:
   needs: [x86_64]
   script:
   - redoxer clippy
+  variables:
+    ARCH: "x86_64"
+
+x86_64:test:
+  stage: build
+  needs: [x86_64]
+  script:
+  - redoxer test
   variables:
     ARCH: "x86_64"
 

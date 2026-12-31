@@ -2,3 +2,15 @@
 	path = redox-path
 	url = https://gitlab.redox-os.org/redox-os/redox-path.git
 	branch = main
+[submodule "redox-os"]
+	path = redox-os
+	url = https://github.com/KMiri-rs/redox-os.git
+	branch = kmiri
+[submodule "relibc"]
+	path = relibc
+	url = https://github.com/KMiri-rs/relibc.git
+	branch = kmiri
+[submodule "redoxfs"]
+	path = redoxfs
+	url = https://github.com/KMiri-rs/redoxfs.git
+	branch = kmiri

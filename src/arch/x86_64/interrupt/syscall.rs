@@ -26,7 +26,6 @@ pub unsafe fn init() {
         let star_high = u32::from(syscall_cs_ss_base) | (u32::from(sysret_cs_ss_base) << 16);
 
         msr::wrmsr(msr::IA32_STAR, u64::from(star_high) << 32);
-        #[expect(clippy::fn_to_numeric_cast)]
         msr::wrmsr(msr::IA32_LSTAR, syscall_instruction as *const () as u64);
 
         // DF needs to be cleared, required by the compiler ABI. If DF were not part of FMASK,
@@ -111,15 +110,9 @@ pub unsafe extern "C" fn syscall_instruction() {
     push_scratch!(),
     push_preserved!(),
 
-    // TODO: Map PTI
-    // $crate::arch::x86_64::pti::map();
-
     // Call inner funtion
     "mov rdi, rsp;",
     "call __inner_syscall_instruction;",
-
-    // TODO: Unmap PTI
-    // $crate::arch::x86_64::pti::unmap();
 
     "
     .globl enter_usermode

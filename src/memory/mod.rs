@@ -9,6 +9,8 @@ use core::{
     sync::atomic::{AtomicU8, AtomicUsize, Ordering},
 };
 
+use alloc::sync::Arc;
+
 pub use kernel_mapper::KernelMapper;
 use spin::{once::Once, Mutex};
 use syscall::NumaMemoryPolicy;
@@ -18,6 +20,7 @@ use crate::{
     context::{
         self,
         memory::{AccessMode, PfError},
+        ContextLock,
     },
     kernel_executable_offsets::{__usercopy_end, __usercopy_start},
     numa::{self, FreeListMask},
@@ -25,7 +28,10 @@ use crate::{
     syscall::error::{Error, ENOMEM},
 };
 pub use rmm::{Arch as RmmArch, PageFlags, PhysicalAddress, TableKind, VirtualAddress};
-use rmm::{BumpAllocator, FrameAllocator, FrameCount, FrameUsage, MemoryArea};
+use rmm::{
+    BumpAllocator, DiscontiguousMemoryArea, FrameAllocator, FrameCount, FrameUsage, MemoryArea,
+    MAX_MEMORY_AREA_COUNT,
+};
 
 mod kernel_mapper;
 pub mod page;
@@ -34,12 +40,13 @@ pub use page::*;
 pub type PageMapper = rmm::PageMapper<RmmA, crate::memory::TheFrameAllocator>;
 
 /// Available physical memory areas
-pub(crate) static AREAS: SyncUnsafeCell<[rmm::MemoryArea; 512]> = SyncUnsafeCell::new(
-    [rmm::MemoryArea {
-        base: PhysicalAddress::new(0),
-        size: 0,
-    }; 512],
-);
+pub(crate) static AREAS: SyncUnsafeCell<[rmm::MemoryArea; MAX_MEMORY_AREA_COUNT]> =
+    SyncUnsafeCell::new(
+        [rmm::MemoryArea {
+            base: PhysicalAddress::new(0),
+            size: 0,
+        }; MAX_MEMORY_AREA_COUNT],
+    );
 pub(crate) static AREA_COUNT: SyncUnsafeCell<u16> = SyncUnsafeCell::new(0);
 
 // TODO: Share code
@@ -76,20 +83,18 @@ pub fn allocate_p2frame_with_mask(
     fallback: bool,
     must_be_zero: bool,
 ) -> Option<Frame> {
-    let numreg = numa::number_of_memory_regions();
-    if numreg == 0 {
+    let lists = FREE_LISTS.get().unwrap();
+    if lists.len() == 1 {
         return allocate_p2frame_complex(order, (), None, order, 0, must_be_zero).map(|e| e.0);
     }
 
-    for i in 0..numreg {
+    for i in 0..lists.len() {
         if mask.is_enabled(i)
-            && let Some(_) = FREE_LISTS.get().unwrap().get(i)
-        {
-            if let Some((frame, _)) =
+            && let Some(_) = lists.get(i)
+            && let Some((frame, _)) =
                 allocate_p2frame_complex(order, (), None, order, i, must_be_zero)
-            {
-                return Some(frame);
-            }
+        {
+            return Some(frame);
         }
     }
 
@@ -105,15 +110,13 @@ pub fn allocate_p2frame_with_mask(
         } else {
             // if distance info is not available, just try allocating from the remaining memory regions
             // not present in the mask
-            for i in 0..numreg {
+            for i in 0..lists.len() {
                 if !mask.is_enabled(i)
-                    && let Some(_) = FREE_LISTS.get().unwrap().get(i)
-                {
-                    if let Some((frame, _)) =
+                    && let Some(_) = lists.get(i)
+                    && let Some((frame, _)) =
                         allocate_p2frame_complex(order, (), None, order, i, must_be_zero)
-                    {
-                        return Some(frame);
-                    }
+                {
+                    return Some(frame);
                 }
             }
         }
@@ -127,23 +130,18 @@ pub fn allocate_p2frame(order: u32, must_be_zero: bool) -> Option<Frame> {
     static RR_INDEX: AtomicU8 = AtomicU8::new(0);
     let len = FREE_LISTS.get().unwrap().len();
 
-    if len == 1 {
+    if !numa::is_supported() || len == 1 {
         return allocate_p2frame_complex(order, (), None, order, 0, must_be_zero).map(|e| e.0);
     }
 
     // relaxed ordering since we only want atomicity
-    let index =
-        usize::from(RR_INDEX.fetch_add(1, Ordering::Relaxed)) % numa::number_of_memory_regions();
-    for i in index..len {
+    let index = usize::from(RR_INDEX.fetch_add(1, Ordering::Relaxed)) % len;
+    for i in (index..len).chain(0..index) {
         if let Some(frame) = allocate_p2frame_complex(order, (), None, order, i, must_be_zero) {
             return Some(frame.0);
         }
     }
-    for i in 0..index {
-        if let Some(frame) = allocate_p2frame_complex(order, (), None, order, i, must_be_zero) {
-            return Some(frame.0);
-        }
-    }
+
     None
 }
 pub fn allocate_frame(must_be_zero: bool) -> Option<Frame> {
@@ -223,6 +221,10 @@ pub fn allocate_p2frame_complex(
     info.mark_used();
     drop(freelist);
 
+    #[cfg(all(miri, feature = "kmiri", not(test)))]
+    unsafe {
+        crate::startup::memory::kmiri::frames(frame.base(), min_order, true);
+    }
     if must_be_zero {
         unsafe {
             (RmmA::phys_to_virt(frame.base()).data() as *mut u8)
@@ -254,6 +256,10 @@ pub unsafe fn deallocate_p2frame(orig_frame: Frame, order: u32) {
 
     let initial_info = get_page_info(orig_frame)
         .unwrap_or_else(|| panic!("missing PageInfo for {orig_frame:?} being freed"));
+    #[cfg(all(miri, feature = "kmiri", not(test)))]
+    unsafe {
+        crate::startup::memory::kmiri::frames(orig_frame.base(), order, false);
+    }
     initial_info.refcount.store(0, Ordering::Relaxed);
 
     let mut largest_order = order;
@@ -452,6 +458,15 @@ impl core::fmt::Debug for P2Frame {
     }
 }
 
+#[cfg(test)]
+impl Default for Frame {
+    fn default() -> Self {
+        Self {
+            physaddr: NonZeroUsize::new(0x1).unwrap(),
+        }
+    }
+}
+
 impl core::fmt::Debug for Frame {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "[frame at {:p}]", self.base().data() as *const u8)
@@ -592,7 +607,7 @@ impl<T> FrameAllocated<T> {
 
     #[inline]
     fn as_ptr(&self) -> *mut T {
-        unsafe { RmmA::phys_to_virt(self.frame.base()).data() as *mut T }
+        RmmA::phys_to_virt(self.frame.base()).data() as *mut T
     }
 }
 
@@ -747,7 +762,7 @@ const _: () = {
 };
 
 #[cold]
-fn init_sections(mut allocator: &mut BumpAllocator<RmmA>) {
+fn init_sections(allocator: &mut BumpAllocator<RmmA>) -> Option<numa::RegionMask> {
     let number_of_memory_regions = numa::number_of_memory_regions();
 
     let (free_areas, offset_into_first_free_area) = allocator.free_areas();
@@ -775,16 +790,17 @@ fn init_sections(mut allocator: &mut BumpAllocator<RmmA>) {
                     .next_multiple_of(MAX_SECTION_SIZE);
                 let aligned_start = area.base.data() / MAX_SECTION_SIZE * MAX_SECTION_SIZE;
 
-                if number_of_memory_regions > 0 {
-                    if let Some(next_memory_region) =
+                if numa::is_supported()
+                    && number_of_memory_regions > 1
+                    && let Some(next_memory_region) =
                         numa::nearest_next_memory_region(area.base.data(), false)
-                        && next_memory_region.start < area.base.add(area.size).data()
-                        && next_memory_region.start + next_memory_region.length
-                            > area.base.add(area.size).data()
-                        && !next_memory_region.start.is_multiple_of(MAX_SECTION_SIZE)
-                    {
-                        return (aligned_end - aligned_start) / MAX_SECTION_SIZE + 1;
-                    }
+                    && next_memory_region.start < aligned_end
+                    && next_memory_region.start + next_memory_region.length > aligned_end
+                    // when a NUMA memory boundary overlaps with a section boundary
+                    // a new section will be created anyway, so there's no need to add 1
+                    && !next_memory_region.start.is_multiple_of(MAX_SECTION_SIZE)
+                {
+                    return (aligned_end - aligned_start) / MAX_SECTION_SIZE + 1;
                 }
 
                 (aligned_end - aligned_start) / MAX_SECTION_SIZE
@@ -804,28 +820,13 @@ fn init_sections(mut allocator: &mut BumpAllocator<RmmA>) {
         }
     };
 
-    let mut iter = free_areas_iter().peekable();
+    let mut dis = DiscontiguousMemoryArea::new(free_areas, offset_into_first_free_area);
 
-    let mut sections_fill = |region: Option<MemoryArea>,
-                             i: &mut usize, // out parameter
-                             force: bool|
-     -> Option<MemoryArea> {
-        let mut iter = free_areas_iter().peekable();
+    let mut sections_fill = |i: &mut usize, areas: &[MemoryArea]| {
+        let mut iter = areas.iter().filter(|e| e.size != usize::MAX).peekable();
 
-        while let Some(mut memory_map_area) = iter.next() {
-            if !{
-                if let Some(region) = region
-                    && !force
-                {
-                    memory_map_area.base >= region.base
-                        && memory_map_area.base.data() < region.base.data() + region.size
-                } else {
-                    true
-                }
-            } {
-                continue;
-            }
-
+        while let Some(memory_map_area) = iter.next() {
+            let mut memory_map_area = memory_map_area.clone();
             // TODO: NonZeroUsize
 
             // TODO: x86_32 fails without this check
@@ -842,13 +843,6 @@ fn init_sections(mut allocator: &mut BumpAllocator<RmmA>) {
 
             while let Some(next_area) = iter.peek()
                 && next_area.base == memory_map_area.base.add(memory_map_area.size)
-                && if let Some(region) = region {
-                    next_area.base >= region.base
-                        && next_area.base.data() < region.base.data() + region.size
-                        && !force
-                } else {
-                    true
-                }
             {
                 memory_map_area.size += next_area.size;
                 let _ = iter.next();
@@ -867,30 +861,13 @@ fn init_sections(mut allocator: &mut BumpAllocator<RmmA>) {
 
             let mut pages_left = memory_map_area.size.div_floor(PAGE_SIZE);
             let mut base = Frame::containing(memory_map_area.base);
-            let mut return_value = None;
 
             while pages_left > 0 {
                 let page_info_max_count = core::cmp::min(pages_left, MAX_SECTION_PAGE_COUNT);
                 let pages_to_next_section =
                     (MAX_SECTION_SIZE - (base.base().data() % MAX_SECTION_SIZE)) / PAGE_SIZE;
-                let mut page_info_count =
+                let page_info_count =
                     core::cmp::min(page_info_max_count, pages_to_next_section);
-
-                if !force
-                    && let Some(region) = region
-                    && base.base() >= region.base
-                    && base.base().data() < region.base.data() + region.size
-                    && (page_info_count * PAGE_SIZE
-                        > (region.base.data() + region.size - base.base().data()))
-                {
-                    page_info_count =
-                        (region.base.data() + region.size - base.base().data()) / PAGE_SIZE;
-                    return_value = Some(MemoryArea {
-                        base: PhysicalAddress::new(region.base.data() + region.size),
-                        size: (base.physaddr.get() + pages_left * PAGE_SIZE)
-                            - (region.base.data() + region.size),
-                    });
-                }
 
                 let page_info_array_size_pages =
                     (page_info_count * size_of::<PageInfo>()).div_ceil(PAGE_SIZE);
@@ -916,30 +893,34 @@ fn init_sections(mut allocator: &mut BumpAllocator<RmmA>) {
 
                 pages_left -= page_info_count;
                 base = base.next_by(page_info_count);
-                if let Some(return_value) = return_value {
-                    return Some(return_value);
-                }
             }
         }
-        return None;
     };
     let mut i = 0;
 
-    if number_of_memory_regions > 0
+    let region_mask = if number_of_memory_regions > 1
         && let Some(regions) = numa::memory_regions()
     {
-        for region in regions {
-            let mut sections_fill_result = Some(region);
-            let mut force = false;
+        let mut region_mask: numa::RegionMask = [false; numa::MAX_MEM_REGIONS];
 
-            while let Some(mut region) = sections_fill_result {
-                sections_fill_result = sections_fill(Some(region), &mut i, force);
-                force = true;
+        for (index, region) in regions.enumerate() {
+            if index == 0 {
+                let left = dis.bisect(region.base, true);
+                assert_eq!(left.count(), 0);
             }
+            let left = dis.bisect(region.base.add(region.size), true);
+
+            if left.count() != 0 {
+                region_mask[index] = true;
+                sections_fill(&mut i, left.areas());
+            }
+            dis = dis.bisect(region.base.add(region.size), false);
         }
+        Some(region_mask)
     } else {
-        sections_fill(None, &mut i, false);
-    }
+        sections_fill(&mut i, dis.areas());
+        None
+    };
 
     let sections = &mut sections[..i];
 
@@ -962,12 +943,12 @@ fn init_sections(mut allocator: &mut BumpAllocator<RmmA>) {
         }
     }
 
-    let mut append_page = |page: Frame,
-                           info: &'static PageInfo,
-                           order,
-                           first_pages: &mut [Option<(Frame, &'static PageInfo)>; 11],
-                           last_pages: &mut [Option<(Frame, &PageInfo)>; 11],
-                           allocator: &mut BumpAllocator<RmmA>| {
+    let append_page = |page: Frame,
+                       info: &'static PageInfo,
+                       order,
+                       first_pages: &mut [Option<(Frame, &'static PageInfo)>; 11],
+                       last_pages: &mut [Option<(Frame, &PageInfo)>; 11],
+                       allocator: &mut BumpAllocator<RmmA>| {
         let this_page = (page, info);
 
         if page.base() < allocator.abs_offset() {
@@ -1003,8 +984,8 @@ fn init_sections(mut allocator: &mut BumpAllocator<RmmA>) {
         };
     }
 
-    let mut free_list_fill = |region: Option<MemoryArea>,
-                              allocator: &mut BumpAllocator<RmmA>|
+    let free_list_fill = |region: Option<MemoryArea>,
+                          allocator: &mut BumpAllocator<RmmA>|
      -> [Option<(Frame, &'static PageInfo)>; ORDER_COUNT as usize] {
         let mut first_pages: [Option<(Frame, &'static PageInfo)>; ORDER_COUNT as usize] =
             [None; ORDER_COUNT as usize];
@@ -1112,21 +1093,29 @@ fn init_sections(mut allocator: &mut BumpAllocator<RmmA>) {
     };
 
     let free_lists;
-    if let Some(regions) = numa::memory_regions() {
+    if numa::is_supported()
+        && number_of_memory_regions > 1
+        && let Some(regions) = numa::memory_regions()
+    {
+        let region_mask = region_mask.as_ref().expect("Unexpected none");
+        let actual_count = region_mask.iter().filter(|e| **e).count();
         let free_list_page = allocator
             .allocate(FrameCount::new(
-                (numa::number_of_memory_regions() * size_of::<Mutex<FreeList>>())
-                    .div_ceil(PAGE_SIZE),
+                (actual_count * size_of::<FreeList>()).div_ceil(PAGE_SIZE),
             ))
             .expect("Failed to allocate free list page");
-        let va = unsafe { RmmA::phys_to_virt(free_list_page).data() as *mut FreeList };
-        free_lists = unsafe { slice::from_raw_parts_mut(va, numa::number_of_memory_regions()) };
-        for (i, region) in regions.enumerate() {
+        let va = RmmA::phys_to_virt(free_list_page).data() as *mut FreeList;
+        free_lists = unsafe { slice::from_raw_parts_mut(va, actual_count) };
+        for (i, region) in regions
+            .enumerate()
+            .filter_map(|(i, e)| region_mask[i].then_some(e))
+            .enumerate()
+        {
             let free_list = FreeList {
                 upper_limit: region.base.add(region.size).data(),
                 lower_limit: region.base.data(),
                 free_list_inner: Mutex::new(FreeListInner {
-                    for_orders: free_list_fill(Some(region), &mut allocator)
+                    for_orders: free_list_fill(Some(region), allocator)
                         .map(|pair| pair.map(|(frame, _)| frame)),
                     used_frames: 0,
                 }),
@@ -1137,13 +1126,13 @@ fn init_sections(mut allocator: &mut BumpAllocator<RmmA>) {
         let free_list_page = allocator
             .allocate(FrameCount::new(size_of::<FreeList>().div_ceil(PAGE_SIZE)))
             .expect("Failed to allocate free list page");
-        let va = unsafe { RmmA::phys_to_virt(free_list_page).data() as *mut FreeList };
+        let va = RmmA::phys_to_virt(free_list_page).data() as *mut FreeList;
         free_lists = unsafe { slice::from_raw_parts_mut(va, 1) };
         let free_list = FreeList {
             upper_limit: usize::MAX,
             lower_limit: 0,
             free_list_inner: Mutex::new(FreeListInner {
-                for_orders: free_list_fill(None, &mut allocator)
+                for_orders: free_list_fill(None, allocator)
                     .map(|pair| pair.map(|(frame, _)| frame)),
                 used_frames: 0,
             }),
@@ -1155,11 +1144,13 @@ fn init_sections(mut allocator: &mut BumpAllocator<RmmA>) {
 
     //debug_freelist();
     debug!("Initial freelist consistent");
+
+    region_mask
 }
 
 #[cold]
-pub fn init_mm(allocator: &mut BumpAllocator<RmmA>) {
-    init_sections(allocator);
+pub fn init_mm(allocator: &mut BumpAllocator<RmmA>) -> Option<numa::RegionMask> {
+    let mask = init_sections(allocator);
 
     unsafe {
         // would have been interesting otherwise
@@ -1174,6 +1165,7 @@ pub fn init_mm(allocator: &mut BumpAllocator<RmmA>) {
 
         THE_ZEROED_FRAME.get().write(Some((the_frame, the_info)));
     }
+    mask
 }
 
 #[derive(Debug, PartialEq)]
@@ -1438,11 +1430,30 @@ pub fn page_fault_handler(
 
     if address_is_user && (caused_by_user || is_usercopy) {
         let mut token = unsafe { CleanLockToken::new() };
-        match context::memory::try_correcting_page_tables(faulting_page, mode, &mut token) {
-            Ok(()) => return Ok(()),
-            Err(PfError::Oom) => todo!("oom"),
-            Err(PfError::Segv | PfError::RecursionLimitExceeded) => (),
-            Err(PfError::NonfatalInternalError) => todo!(),
+        loop {
+            match context::memory::try_correcting_page_tables(faulting_page, mode, &mut token) {
+                Ok(()) => return Ok(()),
+                Err(PfError::Oom) => {
+                    let Some(ctx_lock) = find_newest_killable_context(&mut token) else {
+                        error!("OUT OF MEMORY! No more context to kill");
+                        break;
+                    };
+                    let mut ctx_guard = ctx_lock.write(token.token());
+                    error!(
+                        "OUT OF MEMORY! Killing PID {} ctx id {} {:?}",
+                        ctx_guard.pid, ctx_guard.debug_id, ctx_guard.name
+                    );
+                    // cannot call exit_this_context as that would trigger context switch
+                    assert!(!context::is_current(&ctx_lock));
+                    ctx_guard.being_sigkilled = true;
+                    ctx_guard.status = context::Status::Runnable;
+                    let files = crate::syscall::exit_context_pre(&mut ctx_guard);
+                    drop(ctx_guard);
+                    crate::syscall::exit_context(None, ctx_lock, files, &mut token);
+                }
+                Err(PfError::Segv | PfError::RecursionLimitExceeded) => break,
+                Err(PfError::NonfatalInternalError) => todo!(),
+            }
         }
     }
 
@@ -1453,6 +1464,29 @@ pub fn page_fault_handler(
 
     Err(Segv)
 }
+
+fn find_newest_killable_context(token: &mut CleanLockToken) -> Option<Arc<ContextLock>> {
+    let mut newest_ctx = None;
+    let mut newest_pid = 0;
+    let _cpu_id = Some(crate::cpu_id());
+    {
+        let mut contexts_guard = context::contexts(token.downgrade());
+        let (contexts_guard, mut token_lock) = contexts_guard.token_split();
+        for ctx_lock in contexts_guard.iter() {
+            let ctx_guard = ctx_lock.read(token_lock.token());
+            if ctx_guard.being_sigkilled || ctx_guard.running || ctx_guard.euid == 0 {
+                continue;
+            }
+            if ctx_guard.pid > newest_pid {
+                newest_pid = ctx_guard.pid;
+                drop(ctx_guard);
+                newest_ctx = Some(ctx_lock.0.clone());
+            }
+        }
+    }
+    newest_ctx
+}
+
 static THE_ZEROED_FRAME: SyncUnsafeCell<Option<(Frame, &'static PageInfo)>> =
     SyncUnsafeCell::new(None);
 
@@ -1473,10 +1507,12 @@ pub fn init_frame(init_rc: RefCount, must_be_zero: bool) -> Result<Frame, PfErro
             new_frame
         )
     });
-    debug_assert_eq!(page_info.refcount(), Some(RefCount::One));
+    // mark_used reserves the frame before init_frame publishes its first owner.
+    debug_assert_eq!(page_info.refcount.load(Ordering::Relaxed), RC_USED_NOT_FREE);
     page_info
         .refcount
         .store(init_rc.to_raw(), Ordering::Relaxed);
+    debug_assert_eq!(page_info.refcount(), Some(init_rc));
 
     Ok(new_frame)
 }

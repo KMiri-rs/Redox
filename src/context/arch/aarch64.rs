@@ -1,24 +1,27 @@
 use crate::{
     arch::{device::cpu::registers::control_regs, interrupt::InterruptStack},
+    common::aligned_box::AlignedBox,
     context::context::Kstack,
-    percpu::PercpuBlock,
     syscall::FloatRegisters,
 };
-use core::{mem::offset_of, ptr, sync::atomic::AtomicBool};
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
+use core::mem::offset_of;
+use core::ptr;
 use spin::Once;
 use syscall::{EnvRegisters, Result};
-
-/// This must be used by the kernel to ensure that context switches are done atomically
-/// Compare and exchange this to true when beginning a context switch on any CPU
-/// The `Context::switch_to` function will set it back to false, allowing other CPU's to switch
-/// This must be done, as no locks can be held on the stack during switch
-pub static CONTEXT_SWITCH_LOCK: AtomicBool = AtomicBool::new(false);
 
 // 512 bytes for registers, extra bytes for fpcr and fpsr
 pub const KFX_ALIGN: usize = 16;
 
+pub fn new_kfx() -> Result<AlignedBox<[u8], { KFX_ALIGN }>> {
+    let kfx = AlignedBox::try_zeroed_slice(crate::arch::kfx_size())?;
+    Ok(kfx)
+}
+
 #[derive(Clone, Debug)]
 pub struct Context {
+    #[cfg(all(miri, feature = "kmiri", not(test)))]
+    machine_id: Option<usize>,
     elr_el1: usize,
     sp_el0: usize,
     pub(crate) tpidr_el0: usize, /* Pointer to TLS region for this Context               */
@@ -44,6 +47,8 @@ pub struct Context {
 impl Context {
     pub fn new() -> Context {
         Context {
+            #[cfg(all(miri, feature = "kmiri", not(test)))]
+            machine_id: None,
             elr_el1: 0,
             sp_el0: 0,
             tpidr_el0: 0,
@@ -103,11 +108,22 @@ impl Context {
             }
         }
 
-        self.set_lr(crate::arch::interrupt::syscall::enter_usermode as usize);
+        self.set_lr(crate::arch::interrupt::syscall::enter_usermode as *const () as usize);
         self.set_x28(func as usize);
         self.set_context_handle();
 
         self.set_stack(stack_top as usize);
+        #[cfg(all(miri, feature = "kmiri", not(test)))]
+        unsafe {
+            // Keep the entry outside the machine stack and the saved user frame.
+            let slot = stack_top.sub(16).cast::<extern "C" fn()>();
+            slot.write(func);
+            let available = slot as usize - (stack.initial_top() as usize - stack.len());
+            self.machine_id = Some(crate::startup::memory::kmiri::schedule::create(
+                slot as usize,
+                available,
+            ));
+        }
     }
 
     #[allow(unused)]
@@ -205,6 +221,7 @@ pub unsafe fn empty_cr3() -> rmm::PhysicalAddress {
     }
 }
 
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
 #[target_feature(enable = "neon")]
 unsafe extern "C" fn fp_save(float_regs: &mut FloatRegisters) {
     unsafe {
@@ -239,6 +256,7 @@ unsafe extern "C" fn fp_save(float_regs: &mut FloatRegisters) {
     }
 }
 
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
 #[target_feature(enable = "neon")]
 unsafe extern "C" fn fp_load(float_regs: &mut FloatRegisters) {
     unsafe {
@@ -273,6 +291,7 @@ unsafe extern "C" fn fp_load(float_regs: &mut FloatRegisters) {
     }
 }
 
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
 pub unsafe fn switch_to(prev: &mut super::Context, next: &mut super::Context) {
     unsafe {
         fp_save(&mut *(prev.kfx.as_mut_ptr() as *mut FloatRegisters));
@@ -283,14 +302,11 @@ pub unsafe fn switch_to(prev: &mut super::Context, next: &mut super::Context) {
             fp_load(&mut *(next.kfx.as_mut_ptr() as *mut FloatRegisters));
         }
 
-        PercpuBlock::current()
-            .new_addrsp_tmp
-            .set(next.addr_space.clone());
-
         switch_to_inner(&mut prev.arch, &mut next.arch)
     }
 }
 
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
 #[unsafe(naked)]
 unsafe extern "C" fn switch_to_inner(_prev: &mut Context, _next: &mut Context) {
     core::arch::naked_asm!(
@@ -390,4 +406,11 @@ unsafe extern "C" fn switch_to_inner(_prev: &mut Context, _next: &mut Context) {
 
         switch_hook = sym crate::context::switch_finish_hook,
     );
+}
+
+#[cfg(all(miri, feature = "kmiri", not(test)))]
+pub fn prepare_switch(next: &super::Context) -> usize {
+    next.arch
+        .machine_id
+        .unwrap_or_else(crate::startup::memory::kmiri::schedule::idle)
 }

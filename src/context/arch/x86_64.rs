@@ -1,22 +1,15 @@
-use core::{
-    ptr::{addr_of, addr_of_mut},
-    sync::atomic::AtomicBool,
-};
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
+use core::ptr::{addr_of, addr_of_mut};
 
-use crate::syscall::FloatRegisters;
+use crate::{common::aligned_box::AlignedBox, syscall::FloatRegisters};
 
 use crate::{arch::interrupt::InterruptStack, context::context::Kstack, memory::RmmA};
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
 use core::mem::offset_of;
 use rmm::{Arch, VirtualAddress};
 use spin::Once;
 use syscall::{error::*, EnvRegisters};
 use x86::msr;
-
-/// This must be used by the kernel to ensure that context switches are done atomically
-/// Compare and exchange this to true when beginning a context switch on any CPU
-/// The `Context::switch_to` function will set it back to false, allowing other CPU's to switch
-/// This must be done, as no locks can be held on the stack during switch
-pub static CONTEXT_SWITCH_LOCK: AtomicBool = AtomicBool::new(false);
 
 const ST_RESERVED: u128 = 0xFFFF_FFFF_FFFF_0000_0000_0000_0000_0000;
 
@@ -26,9 +19,19 @@ pub const KFX_ALIGN: usize = 16;
 #[cfg(not(cpu_feature_never = "xsave"))]
 pub const KFX_ALIGN: usize = 64;
 
+pub fn new_kfx() -> Result<AlignedBox<[u8], { KFX_ALIGN }>> {
+    let mut kfx = AlignedBox::try_zeroed_slice(crate::arch::kfx_size())?;
+    // FCW - x86 FPU exception mask
+    kfx[0..2].copy_from_slice(&0x037F_u16.to_ne_bytes());
+    // MXCSR - SIMD exception mask
+    kfx[24..28].copy_from_slice(&0x1F80_u32.to_ne_bytes());
+    Ok(kfx)
+}
+
 // TODO: stack guarding?
 
 #[repr(C)]
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
 struct InFxsaveAvailable {
     /// RBX register
     rbx: usize,
@@ -49,6 +52,8 @@ struct InFxsaveAvailable {
 pub struct Context {
     /// Stack pointer
     pub(crate) rsp: usize,
+    #[cfg(all(miri, feature = "kmiri", not(test)))]
+    machine_id: Option<usize>,
     /// FSBASE.
     ///
     /// NOTE: Same fsgsbase behavior as with gsbase.
@@ -66,6 +71,8 @@ impl Context {
     pub fn new() -> Context {
         Context {
             rsp: 0,
+            #[cfg(all(miri, feature = "kmiri", not(test)))]
+            machine_id: None,
             fsbase: 0,
             gsbase: 0,
             userspace_io_allowed: false,
@@ -106,10 +113,17 @@ impl Context {
             }
 
             stack_top = stack_top.sub(size_of::<usize>());
-            stack_top.cast::<usize>().write(func as usize);
+            stack_top.cast::<extern "C" fn()>().write(func);
         }
 
         self.set_stack(stack_top as usize);
+        #[cfg(all(miri, feature = "kmiri", not(test)))]
+        {
+            let available = self.rsp - (stack.initial_top() as usize - stack.len());
+            self.machine_id = Some(unsafe {
+                crate::startup::memory::kmiri::schedule::create(self.rsp, available)
+            });
+        }
     }
 }
 impl super::Context {
@@ -231,14 +245,20 @@ pub unsafe fn empty_cr3() -> rmm::PhysicalAddress {
     }
 }
 
+#[cfg(all(miri, feature = "kmiri", not(test)))]
+pub fn prepare_switch(next: &super::Context) -> usize {
+    next.arch.machine_id.unwrap_or_else(|| {
+        crate::startup::memory::kmiri::schedule::idle()
+    })
+}
+
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
 /// Switch to the next context by restoring its stack and registers
 pub unsafe fn switch_to(prev: &mut super::Context, next: &mut super::Context) {
     unsafe {
         let pcr = crate::arch::gdt::pcr();
 
-        if let Some(ref stack) = next.kstack {
-            crate::arch::gdt::set_tss_stack(pcr, stack.initial_top() as usize);
-        }
+        crate::arch::gdt::set_tss_stack(pcr, next.kstack.initial_top() as usize);
         crate::arch::gdt::set_userspace_io_allowed(pcr, next.arch.userspace_io_allowed);
 
         // The syscall ABI allows the kernel to clobber the xmm/ymm/zmm registers. Hence, if the
@@ -288,7 +308,7 @@ pub unsafe fn switch_to(prev: &mut super::Context, next: &mut super::Context) {
         if next.inside_syscall {
             core::arch::asm!(concat!(
                 alternative!(
-                    feature: "xsave",
+                    feature: "avx",
                     // AVX is available
                     then: [
                         "vzeroall"
@@ -387,8 +407,6 @@ pub unsafe fn switch_to(prev: &mut super::Context, next: &mut super::Context) {
             );
         }
 
-        (*pcr).percpu.new_addrsp_tmp.set(next.addr_space.clone());
-
         switch_to_inner(
             &mut prev.arch,
             &mut next.arch,
@@ -400,6 +418,7 @@ pub unsafe fn switch_to(prev: &mut super::Context, next: &mut super::Context) {
 
 // Check disassembly!
 #[unsafe(naked)]
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
 unsafe extern "sysv64" fn switch_to_inner(
     _prev: &mut Context,
     _next: &mut Context,

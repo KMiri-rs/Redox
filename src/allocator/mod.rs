@@ -22,9 +22,7 @@ unsafe fn map_heap(mapper: &mut KernelMapper<true>, offset: usize, size: usize) 
                 .map_phys(
                     page.start_address(),
                     phys,
-                    PageFlags::new()
-                        .write(true)
-                        .global(cfg!(not(feature = "pti"))),
+                    PageFlags::new().write(true).global(true),
                     // TODO: consider growing the kernel heap with huge pages?
                     0,
                 )
@@ -34,6 +32,14 @@ unsafe fn map_heap(mapper: &mut KernelMapper<true>, offset: usize, size: usize) 
     }
 
     flush_all.flush();
+    #[cfg(all(miri, feature = "kmiri", not(test)))]
+    unsafe {
+        crate::startup::memory::kmiri::pool_born(
+            offset as *mut u8,
+            size,
+            crate::memory::PAGE_SIZE,
+        );
+    }
 }
 
 pub unsafe fn init() {

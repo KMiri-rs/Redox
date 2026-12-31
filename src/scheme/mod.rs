@@ -165,10 +165,9 @@ enum Handle {
     Scheme(KernelSchemes),
 }
 
-/// Schemes list
-
 // TODO: Depending on whether we actually want to expose scheme IDs to userspace, a faster way
 // could be to just take the static scheme ID or pointer of Weak<UserInner> and use that directly.
+/// Schemes list
 static HANDLES: Once<RwLock<L1, HashMap<SchemeId, Handle>>> = Once::new();
 
 static SCHEME_LIST_NEXT_ID: AtomicUsize = AtomicUsize::new(MAX_GLOBAL_SCHEMES);
@@ -269,10 +268,10 @@ impl SchemeList {
         let scheme = handles().write(token.token()).remove(&SchemeId(id));
 
         assert!(scheme.is_some());
-        if let Some(Handle::Scheme(KernelSchemes::User(user))) = scheme
-            && let Some(user) = Arc::into_inner(user.inner)
-        {
-            user.into_drop(token);
+        if let Some(Handle::Scheme(KernelSchemes::User(user))) = scheme {
+            // In-flight calls also own the scheme, so the last socket close
+            // must wake them before the final strong reference can disappear.
+            user.inner.disconnect(token);
         }
     }
 }
@@ -293,29 +292,31 @@ impl KernelScheme for SchemeList {
         token: &mut CleanLockToken,
     ) -> Result<OpenResult> {
         let scheme_id = SchemeId(scheme_id);
-        match handles()
+        let inner_opt = match handles()
             .read(token.token())
             .get(&scheme_id)
             .ok_or(Error::new(EBADF))?
         {
             Handle::Scheme(KernelSchemes::User(UserScheme { inner })) => {
-                let scheme_ref = KernelSchemeRef::User(Arc::downgrade(inner));
-                let params = unsafe { user_buf.read_exact::<NewFdParams>()? };
-
-                return Ok(OpenResult::External(Arc::new(RwLock::new(
-                    FileDescription {
-                        scheme_ref,
-                        number: params.number,
-                        offset: params.offset,
-                        flags: params.flags as u32,
-                        internal_flags: InternalFlags::from_extra0(params.internal_flags)
-                            .ok_or(Error::new(EINVAL))?,
-                    },
-                ))));
+                Some(Arc::downgrade(inner))
             }
-            Handle::SchemeCreationCapability => (),
+            Handle::SchemeCreationCapability => None,
             _ => return Err(Error::new(EBADF)),
         };
+        if let Some(inner) = inner_opt {
+            let params = unsafe { user_buf.read_exact::<NewFdParams>()? };
+
+            return Ok(OpenResult::External(Arc::new(RwLock::new(
+                FileDescription {
+                    scheme_ref: KernelSchemeRef::User(inner),
+                    number: params.number,
+                    offset: params.offset,
+                    flags: params.flags as u32,
+                    internal_flags: InternalFlags::from_extra0(params.internal_flags)
+                        .ok_or(Error::new(EINVAL))?,
+                },
+            ))));
+        }
 
         const EXPECTED: &[u8] = b"create-scheme";
         let mut buf = [0u8; EXPECTED.len()];
@@ -404,7 +405,7 @@ impl KernelScheme for SchemeList {
         let inner = self.get_user_inner(id, token).ok_or(Error::new(EBADF))?;
 
         // TODO: "verb"?
-        if metadata.get(0).copied() != Some(0) {
+        if metadata.first().copied() != Some(0) {
             return Err(Error::new(EINVAL));
         }
 
@@ -440,7 +441,7 @@ impl KernelScheme for SchemeList {
                     let num_read = bytes_read / size_of::<syscall::schemev2::Sqe>();
                     num_processed += num_read;
                 }
-                Err(e) if num_processed > 0 => (),
+                Err(_e) if num_processed > 0 => (),
                 Err(e) => return Err(e),
             }
         }
@@ -720,24 +721,6 @@ pub trait KernelScheme: Send + Sync + 'static {
     ) -> Result<EventFlags> {
         Ok(EventFlags::empty())
     }
-    fn flink(
-        &self,
-        id: usize,
-        new_path: &str,
-        caller_ctx: CallerCtx,
-        token: &mut CleanLockToken,
-    ) -> Result<()> {
-        Err(Error::new(EBADF))
-    }
-    fn frename(
-        &self,
-        id: usize,
-        new_path: &str,
-        caller_ctx: CallerCtx,
-        token: &mut CleanLockToken,
-    ) -> Result<()> {
-        Err(Error::new(EBADF))
-    }
     fn fcntl(
         &self,
         id: usize,
@@ -746,16 +729,6 @@ pub trait KernelScheme: Send + Sync + 'static {
         token: &mut CleanLockToken,
     ) -> Result<usize> {
         Ok(0)
-    }
-    fn unlinkat(
-        &self,
-        file: usize,
-        path: &str,
-        flags: usize,
-        ctx: CallerCtx,
-        token: &mut CleanLockToken,
-    ) -> Result<()> {
-        Err(Error::new(ENOENT))
     }
     fn close(&self, id: usize, token: &mut CleanLockToken) -> Result<()> {
         Ok(())
@@ -826,7 +799,7 @@ pub trait KernelScheme: Send + Sync + 'static {
         match kind {
             // Seems unlikely any kernel scheme will implement this. If so, it can be added back to
             // this trait.
-            Relpathat => Err(Error::new(EOPNOTSUPP)),
+            Relpathat | Frenameat | Flinkat | Fchown | Unlinkat => Err(Error::new(EOPNOTSUPP)),
 
             _ => {
                 if fds.len() != 1 {
@@ -850,10 +823,6 @@ pub trait KernelScheme: Send + Sync + 'static {
                     // old default behavior for all other schemes.
                     Ftruncate | Futimens | Fchmod => Err(Error::new(EBADF)),
 
-                    /* TODO: Support Fchown and Unlinkat using std_fs_call
-                    Fchown => self.kstdfscall(fds, kind, desc, payload, flags, metadata, token),
-                    Unlinkat => self.kstdfscall(fds, kind, payload, metadata, &caller).map(|_| 0)
-                    */
                     _ => Err(Error::new(EOPNOTSUPP)),
                 }
             }

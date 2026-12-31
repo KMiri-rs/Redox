@@ -1,3 +1,6 @@
+#[cfg(all(miri, feature = "kmiri", not(test)))]
+pub use crate::startup::memory::kmiri::smp::{ipi, ipi_single};
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
 use core::sync::atomic::Ordering;
 
 use crate::{
@@ -17,6 +20,7 @@ pub enum IpiTarget {
     Other = 3,
 }
 
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
 #[inline(always)]
 pub fn ipi(kind: IpiKind, target: IpiTarget) {
     if cfg!(not(feature = "multi_core")) || crate::cpu_count() <= 1 {
@@ -32,6 +36,7 @@ pub fn ipi(kind: IpiKind, target: IpiTarget) {
     }
 }
 
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
 #[inline(always)]
 pub fn ipi_single(kind: IpiKind, target: &PercpuBlock) {
     if cfg!(not(feature = "multi_core")) {
@@ -72,4 +77,13 @@ pub(crate) fn handle(hwirq: u32, raw_iar: u32) -> bool {
         crate::arch::device::irqchip::end_root(raw_iar);
     }
     handled
+}
+
+#[cfg(all(miri, feature = "kmiri", not(test)))]
+impl IpiTarget {
+    pub(crate) fn includes(self, local: bool) -> bool {
+        match self {
+            Self::Other => !local,
+        }
+    }
 }

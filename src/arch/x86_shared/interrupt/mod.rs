@@ -11,6 +11,9 @@ pub use super::idt::{available_irqs_iter, is_reserved, set_reserved};
 #[inline(always)]
 pub unsafe fn disable() {
     unsafe {
+        #[cfg(all(miri, feature = "kmiri", not(test)))]
+        crate::startup::memory::kmiri::irq_disable();
+        #[cfg(not(all(miri, feature = "kmiri", not(test))))]
         core::arch::asm!("cli", options(nomem, nostack));
     }
 }
@@ -21,6 +24,9 @@ pub unsafe fn disable() {
 #[inline(always)]
 pub unsafe fn enable_and_halt() {
     unsafe {
+        #[cfg(all(miri, feature = "kmiri", not(test)))]
+        crate::startup::memory::kmiri::wait_for_interrupt(true);
+        #[cfg(not(all(miri, feature = "kmiri", not(test))))]
         core::arch::asm!("sti; hlt", options(nomem, nostack));
     }
 }
@@ -31,6 +37,9 @@ pub unsafe fn enable_and_halt() {
 #[inline(always)]
 pub unsafe fn enable_and_nop() {
     unsafe {
+        #[cfg(all(miri, feature = "kmiri", not(test)))]
+        crate::startup::memory::kmiri::irq_enable();
+        #[cfg(not(all(miri, feature = "kmiri", not(test))))]
         core::arch::asm!("sti; nop", options(nomem, nostack));
     }
 }
@@ -39,6 +48,9 @@ pub unsafe fn enable_and_nop() {
 #[inline(always)]
 pub unsafe fn halt() {
     unsafe {
+        #[cfg(all(miri, feature = "kmiri", not(test)))]
+        crate::startup::memory::kmiri::wait_for_interrupt(false);
+        #[cfg(not(all(miri, feature = "kmiri", not(test))))]
         core::arch::asm!("hlt", options(nomem, nostack));
     }
 }

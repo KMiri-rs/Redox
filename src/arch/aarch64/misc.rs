@@ -7,7 +7,15 @@ use crate::{
 #[cfg(not(test))]
 impl PercpuBlock {
     pub fn current() -> &'static Self {
-        unsafe { &*(crate::arch::device::cpu::registers::control_regs::tpidr_el1() as *const Self) }
+        #[cfg(all(miri, feature = "kmiri", not(test)))]
+        {
+            crate::percpu::get_percpu_block(crate::startup::memory::kmiri::smp::id())
+                .expect("missing CPU block")
+        }
+        #[cfg(not(all(miri, feature = "kmiri", not(test))))]
+        unsafe {
+            &*(crate::arch::device::cpu::registers::control_regs::tpidr_el1() as *const Self)
+        }
     }
 }
 

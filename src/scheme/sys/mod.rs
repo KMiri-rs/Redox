@@ -7,7 +7,7 @@ use ::syscall::{
     dirent::{DirEntry, DirentBuf, DirentKind},
     EINVAL, EIO, EISDIR, ENOTDIR, EPERM,
 };
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{string::String, sync::Arc, vec::Vec};
 use core::str;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -33,6 +33,9 @@ mod fdstat;
 mod iostat;
 mod irq;
 mod log;
+mod memstat;
+#[cfg(all(feature = "numa", target_arch = "x86_64"))]
+mod numa;
 mod stat;
 mod syscall;
 mod uname;
@@ -76,6 +79,9 @@ const FILES: &[(&str, Kind)] = &[
     ("iostat", Rd(iostat::resource)),
     ("irq", Rd(irq::resource)),
     ("log", Rd(log::resource)),
+    ("memstat", Rd(memstat::resource)),
+    #[cfg(all(feature = "numa", target_arch = "x86_64"))]
+    ("numa", Rd(numa::resource)),
     ("syscall", Rd(syscall::resource)),
     ("uname", Rd(uname::resource)),
     ("env", Rd(|_| Ok(Vec::from(crate::startup::init_env())))),
@@ -222,10 +228,12 @@ impl KernelScheme for SysScheme {
                 *data_guard = Some(new_data);
             }
         }
-        let data_guard = data_lock.read(token.token());
-        let data = data_guard.as_ref().ok_or(Error::new(EIO))?;
-        let avail_buf = data.get(pos..).unwrap_or(&[]);
-        buffer.copy_common_bytes_from_slice(avail_buf)
+        let avail_buf = {
+            let data_guard = data_lock.read(token.token());
+            let data = data_guard.as_ref().ok_or(Error::new(EIO))?;
+            data.get(pos..).unwrap_or(&[]).to_vec()
+        };
+        buffer.copy_common_bytes_from_slice(&avail_buf)
     }
     fn kwriteoff(
         &self,
@@ -236,7 +244,7 @@ impl KernelScheme for SysScheme {
         _stored_flags: u32,
         token: &mut CleanLockToken,
     ) -> Result<usize> {
-        let (handler, intermediate, len) = match HANDLES.read(token.token()).get(id)? {
+        let handler = match *HANDLES.read(token.token()).get(id)? {
             Handle::TopLevel
             | Handle::Resource {
                 kind: Kind::Rd(_), ..
@@ -244,13 +252,11 @@ impl KernelScheme for SysScheme {
             Handle::Resource {
                 kind: Kind::Wr(handler),
                 ..
-            } => {
-                let mut intermediate = [0_u8; 256];
-                let len = buffer.copy_common_bytes_to_slice(&mut intermediate)?;
-                (*handler, intermediate, len)
-            }
+            } => handler,
             Handle::SchemeRoot => return Err(Error::new(EBADF)),
         };
+        let mut intermediate = [0_u8; 256];
+        let len = buffer.copy_common_bytes_to_slice(&mut intermediate)?;
         handler(&intermediate[..len], token)
     }
     fn getdents(
@@ -265,21 +271,20 @@ impl KernelScheme for SysScheme {
             return Ok(0);
         };
         match HANDLES.read(token.token()).get(id)? {
-            Handle::Resource { .. } => Err(Error::new(ENOTDIR)),
-            Handle::TopLevel => {
-                let mut buf = DirentBuf::new(buf, header_size).ok_or(Error::new(EIO))?;
-                for (this_idx, (name, _)) in FILES.iter().enumerate().skip(first_index) {
-                    buf.entry(DirEntry {
-                        inode: this_idx as u64,
-                        next_opaque_id: this_idx as u64 + 1,
-                        kind: DirentKind::Regular,
-                        name,
-                    })?;
-                }
-                Ok(buf.finalize())
-            }
-            Handle::SchemeRoot => Err(Error::new(EBADF)),
+            Handle::Resource { .. } => return Err(Error::new(ENOTDIR)),
+            Handle::SchemeRoot => return Err(Error::new(EBADF)),
+            Handle::TopLevel => {}
         }
+        let mut buf = DirentBuf::new(buf, header_size).ok_or(Error::new(EIO))?;
+        for (this_idx, (name, _)) in FILES.iter().enumerate().skip(first_index) {
+            buf.entry(DirEntry {
+                inode: this_idx as u64,
+                next_opaque_id: this_idx as u64 + 1,
+                kind: DirentKind::Regular,
+                name,
+            })?;
+        }
+        Ok(buf.finalize())
     }
 
     fn kfstat(&self, id: usize, buf: UserSliceWo, token: &mut CleanLockToken) -> Result<()> {
@@ -326,4 +331,33 @@ impl KernelScheme for SysScheme {
 
         Ok(())
     }
+}
+
+fn format_bytes(memory: usize) -> String {
+    const GB: usize = 1024 * 1024 * 1024;
+    const MB: usize = 1024 * 1024;
+    const KB: usize = 1024;
+
+    if memory > GB {
+        format_bytes_inner(memory, GB, "GB")
+    } else if memory > MB {
+        format_bytes_inner(memory, MB, "MB")
+    } else if memory > KB {
+        format_bytes_inner(memory, KB, "KB")
+    } else {
+        format!("{memory} B")
+    }
+}
+
+fn format_bytes_inner(memory: usize, divisor: usize, suffix: &'static str) -> String {
+    use core::fmt::Write;
+    let mut s = format!("{}", memory / divisor);
+    if s.len() == 1 {
+        let _ = write!(s, ".{:02}", (memory % divisor) / (divisor / 100));
+    } else if s.len() == 2 {
+        let _ = write!(s, ".{:01}", (memory % divisor) / (divisor / 10));
+    }
+
+    let _ = write!(s, " {suffix}");
+    s
 }

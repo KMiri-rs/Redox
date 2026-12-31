@@ -18,12 +18,28 @@ impl Allocator {
     }
 }
 
+#[cfg(kmiri_program)]
+use crate::startup::memory::kmiri::user;
+
 unsafe impl GlobalAlloc for Allocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         unsafe {
+            #[cfg(kmiri_program)]
+            if user::active() {
+                return user::alloc(layout.size(), layout.align());
+            }
             while let Some(ref mut heap) = *HEAP.lock() {
                 match heap.allocate_first_fit(layout) {
-                    Ok(ptr) => return ptr.as_ptr(),
+                    Ok(ptr) => {
+                        let ptr = ptr.as_ptr();
+                        #[cfg(all(miri, feature = "kmiri", not(test)))]
+                        let ptr = crate::startup::memory::kmiri::object_born(
+                            ptr,
+                            layout.size(),
+                            layout.align(),
+                        );
+                        return ptr;
+                    }
                     Err(()) => {
                         let size = heap.size();
                         super::map_heap(
@@ -41,6 +57,16 @@ unsafe impl GlobalAlloc for Allocator {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         unsafe {
+            #[cfg(kmiri_program)]
+            if user::active() {
+                return user::dealloc(ptr, layout.size(), layout.align());
+            }
+            #[cfg(all(miri, feature = "kmiri", not(test)))]
+            let ptr = crate::startup::memory::kmiri::object_died(
+                ptr,
+                layout.size(),
+                layout.align(),
+            );
             HEAP.lock()
                 .as_mut()
                 .expect("heap not initialized")

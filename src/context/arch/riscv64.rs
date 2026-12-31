@@ -1,15 +1,18 @@
 use crate::{
-    arch::interrupt::InterruptStack, context::context::Kstack, memory::RmmA, percpu::PercpuBlock,
-    syscall::FloatRegisters,
+    arch::interrupt::InterruptStack, common::aligned_box::AlignedBox, context::context::Kstack,
+    memory::RmmA, percpu::PercpuBlock, syscall::FloatRegisters,
 };
 use core::{mem::offset_of, sync::atomic::AtomicBool};
 use rmm::{Arch, VirtualAddress};
 use spin::Once;
 use syscall::{error::*, EnvRegisters};
 
-pub static CONTEXT_SWITCH_LOCK: AtomicBool = AtomicBool::new(false);
-
 pub const KFX_ALIGN: usize = 16;
+
+pub fn new_kfx() -> Result<AlignedBox<[u8], { KFX_ALIGN }>> {
+    let mut kfx = AlignedBox::try_zeroed_slice(crate::arch::kfx_size())?;
+    Ok(kfx)
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Context {
@@ -140,10 +143,6 @@ pub unsafe fn empty_cr3() -> rmm::PhysicalAddress {
 pub unsafe fn switch_to(prev: &mut super::Context, next: &mut super::Context) {
     unsafe {
         // FIXME floating point
-        PercpuBlock::current()
-            .new_addrsp_tmp
-            .set(next.addr_space.clone());
-
         switch_to_inner(&mut prev.arch, &mut next.arch);
     }
 }
@@ -180,9 +179,6 @@ unsafe extern "C" fn switch_to_inner(prev: &mut Context, next: &mut Context) {
 
         sd s10, {off_s10}(a0)
         ld s10, {off_s10}(a1)
-
-        sd s11, {off_s11}(a0)
-        ld s11, {off_s11}(a1)
 
         sd s11, {off_s11}(a0)
         ld s11, {off_s11}(a1)

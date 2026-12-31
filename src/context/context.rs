@@ -5,7 +5,8 @@ use core::{
     num::NonZeroUsize,
     sync::atomic::{AtomicU32, Ordering},
 };
-use syscall::{NumaMemoryPolicy, SigProcControl, Sigcontrol, UPPER_FDTBL_TAG};
+use spin::Lazy;
+use syscall::{SigProcControl, Sigcontrol, UPPER_FDTBL_TAG};
 
 use crate::{
     arch::interrupt::InterruptStack,
@@ -16,10 +17,9 @@ use crate::{
     },
     cpu_set::{LogicalCpuId, LogicalCpuSet},
     cpu_stats,
-    ipi::{ipi, IpiKind, IpiTarget},
     memory::{
-        allocate_p2frame, deallocate_p2frame, Enomem, Frame, FrameAllocated, RaiiFrame, RmmA,
-        RmmArch, PAGE_SIZE,
+        allocate_p2frame, allocate_p2frame_with_mask, Enomem, Frame,
+        FrameAllocated, RaiiFrame, RmmA, RmmArch, PAGE_SIZE,
     },
     percpu::PercpuBlock,
     scheme::{CallerCtx, FileHandle, SchemeId},
@@ -27,10 +27,12 @@ use crate::{
     syscall::usercopy::UserSliceRw,
 };
 
-use crate::syscall::error::{Error, Result, EAGAIN, EBADF, EEXIST, EINVAL, EMFILE, ENOMEM, ESRCH};
+use crate::{
+    context::memory::AddrSpaceSwitchReadGuard,
+    syscall::error::{Error, Result, EAGAIN, EBADF, EEXIST, EINVAL, EMFILE, ENOMEM, ESRCH},
+};
 
 use super::{
-    empty_cr3,
     memory::{AddrSpaceWrapper, GrantFileRef},
     ContextQueueKey,
 };
@@ -72,7 +74,8 @@ pub enum HardBlockedReason {
     /// "SIGSTOP", only procmgr is allowed to switch contexts this state
     Stopped,
     AwaitingMmap {
-        file_ref: GrantFileRef,
+        // Hold the backing file until the fault is resolved.
+        _file_ref: GrantFileRef,
     },
     // TODO: PageFaultOom?
     NotYetStarted,
@@ -129,7 +132,7 @@ pub struct Context {
     pub sched_cpu_time: u128,
     /// Scheduler CPU affinity. If set, [`cpu_id`] can except [`None`] never be anything outside
     /// this set, and hence, this context can never run on CPUs outside it.
-    pub sched_affinity: LogicalCpuSet,
+    pub sched_affinity: Lazy<LogicalCpuSet>,
     /// Keeps track of whether this context is currently handling a syscall. Only up-to-date when
     /// not running, otherwise the status must be read from the percpu (which can not be accessed
     /// by other hw-threads, unless frozen).
@@ -151,7 +154,7 @@ pub struct Context {
     /// Kernel FX - used to store SIMD and FPU registers on context switch
     pub kfx: AlignedBox<[u8], { arch::KFX_ALIGN }>,
     /// Kernel stack, if located on the heap.
-    pub kstack: Option<Kstack>,
+    pub kstack: Kstack,
     /// Address space containing a page table lock, and grants. Normally this will have a value,
     /// but can be None while the context is being reaped or when a new context is created but has
     /// not yet had its address space changed. Note that these are only for user mappings; kernel
@@ -179,8 +182,9 @@ pub struct Context {
     /// Key for the RunQueue.
     ///
     /// This will be set to the corresponding key iff a hw-thread contains this context in its
-    /// `run_queue`.
-    // TODO: what guarantees are there that contexts are not in multiple hw-threads' run_queues?
+    /// `run_queue`. If there's no `run_queue` backing this context, this must be [`None`].
+    /// Assigment to this key must be guaranteed to be `None` beforehand, otherwise assert must be used,
+    /// so there's a guarantee that this context does not get pushed to multiple hw-threads.
     pub queue_key: Option<ContextQueueKey>,
 
     // TODO: id can reappear after wraparound?
@@ -216,7 +220,7 @@ pub struct SignalState {
 }
 
 impl Context {
-    pub fn new(owner_proc_id: Option<NonZeroUsize>) -> Result<Context> {
+    pub fn new(owner_proc_id: Option<NonZeroUsize>, kstack: Kstack) -> Result<Context> {
         static DEBUG_ID: AtomicU32 = AtomicU32::new(1);
         let this = Self {
             debug_id: DEBUG_ID.fetch_add(1, Ordering::Relaxed),
@@ -232,14 +236,14 @@ impl Context {
             switch_time: 0,
             active_cpu_time: 0,
             sched_cpu_time: 0,
-            sched_affinity: LogicalCpuSet::all(),
+            sched_affinity: Lazy::new(|| LogicalCpuSet::all()),
             inside_syscall: false,
             syscall_head: SyscallFrame::Free(RaiiFrame::allocate()?),
             syscall_tail: SyscallFrame::Free(RaiiFrame::allocate()?),
             wake: None,
             arch: arch::Context::new(),
-            kfx: AlignedBox::<[u8], { arch::KFX_ALIGN }>::try_zeroed_slice(crate::arch::kfx_size())?,
-            kstack: None,
+            kfx: super::arch::new_kfx()?,
+            kstack,
             addr_space: None,
             name: ArrayString::new(),
             files: Arc::new(RwLock::new(FdTbl::new())),
@@ -372,58 +376,28 @@ impl Context {
     pub fn is_current_context(&self) -> bool {
         self.running && self.cpu_id == Some(crate::cpu_id())
     }
-
+    #[inline]
     pub fn addr_space(&self) -> Result<&Arc<AddrSpaceWrapper>> {
         self.addr_space.as_ref().ok_or(Error::new(ESRCH))
     }
     pub fn set_addr_space(
         &mut self,
-        addr_space: Option<Arc<AddrSpaceWrapper>>,
-        token: LockToken<L4>,
+        addr_space: Option<(Arc<AddrSpaceWrapper>, LockToken<L4>)>,
     ) -> Option<Arc<AddrSpaceWrapper>> {
-        if let (Some(old), Some(new)) = (&self.addr_space, &addr_space)
-            && Arc::ptr_eq(old, new)
-        {
-            return addr_space;
-        };
+        let addr_space = if self.is_current_context() {
+            let new_guard =
+                addr_space.map(|(new, token)| AddrSpaceSwitchReadGuard::read(new, token));
+            let addr_space = new_guard.as_ref().map(|g| g.arc.clone());
 
-        if self.is_current_context() {
-            // TODO: Share more code with context::arch::switch_to.
-            let this_percpu = PercpuBlock::current();
-
-            if let Some(ref prev_addrsp) = self.addr_space {
-                assert!(Arc::ptr_eq(
-                    this_percpu.current_addrsp.borrow().as_ref().unwrap(),
-                    prev_addrsp
-                ));
-
-                // See [`crate::percpu::switch_arch_hook`].
-                prev_addrsp.used_by.atomic_clear(this_percpu.cpu_id);
-
-                core::sync::atomic::fence(Ordering::SeqCst);
-                this_percpu.maybe_handle_tlb_shootdown();
+            unsafe {
+                PercpuBlock::current().switch_addr_space(self.addr_space.as_ref(), new_guard);
             }
 
-            let _old_addrsp = mem::replace(
-                &mut *this_percpu.current_addrsp.borrow_mut(),
-                addr_space.clone(),
-            );
-
-            match addr_space {
-                Some(ref new) => {
-                    new.used_by.atomic_set(this_percpu.cpu_id);
-                    let new_addrsp = new.acquire_read(token);
-                    unsafe {
-                        new_addrsp.table.utable.make_current();
-                    }
-                }
-                _ => unsafe {
-                    crate::memory::RmmA::set_table(rmm::TableKind::User, empty_cr3());
-                },
-            }
+            addr_space
         } else {
             assert!(!self.running);
-        }
+            addr_space.map(|(addr, _)| addr)
+        };
 
         core::mem::replace(&mut self.addr_space, addr_space)
     }
@@ -436,15 +410,30 @@ impl Context {
         if !self.can_access_regs() {
             return None;
         }
-        let kstack = self.kstack.as_ref()?;
-        Some(unsafe { &*kstack.initial_top().sub(size_of::<InterruptStack>()).cast() })
+        Some(unsafe {
+            &*self
+                .kstack
+                .initial_top()
+                .sub(size_of::<InterruptStack>())
+                .cast()
+        })
     }
     pub fn regs_mut(&mut self) -> Option<&mut InterruptStack> {
         if !self.can_access_regs() {
             return None;
         }
-        let kstack = self.kstack.as_ref()?;
-        Some(unsafe { &mut *kstack.initial_top().sub(size_of::<InterruptStack>()).cast() })
+        Some(unsafe {
+            &mut *self
+                .kstack
+                .initial_top()
+                .sub(size_of::<InterruptStack>())
+                .cast()
+        })
+    }
+    /// Check if any signal is currently pending.
+    pub fn is_interrupted(&self) -> bool {
+        self.sigcontrol()
+            .is_some_and(|(control, pctl, _)| control.currently_pending_unblocked(pctl) != 0)
     }
     pub fn sigcontrol(&self) -> Option<(&Sigcontrol, &SigProcControl, &SignalState)> {
         let (for_thread, for_proc) = Self::sigcontrol_raw(self.sig.as_ref()?);
@@ -591,15 +580,22 @@ pub struct Kstack {
     base: Frame,
 }
 impl Kstack {
-    pub fn new() -> Result<Self, Enomem> {
+    pub fn new(physical_cpu_id: Option<u32>) -> Result<Self, Enomem> {
         let must_be_zero = true;
-        Ok(Self {
-            base: allocate_p2frame(4, must_be_zero).ok_or(Enomem)?,
-        })
+        let base = if let Some(cpu_id) = physical_cpu_id
+            && let Some(mask) = crate::numa::make_mask_early(cpu_id)
+        {
+            allocate_p2frame_with_mask(mask, 4, true, must_be_zero)
+        } else {
+            allocate_p2frame(4, must_be_zero)
+        }
+        .ok_or(Enomem)?;
+        Ok(Self { base })
     }
     pub fn initial_top(&self) -> *mut u8 {
         unsafe { (RmmA::phys_to_virt(self.base.base()).data() as *mut u8).add(PAGE_SIZE << 4) }
     }
+    #[cfg(target_arch = "aarch64")]
     pub fn initial_top_phys(&self) -> usize {
         self.base.base().data() + self.len()
     }
@@ -608,9 +604,25 @@ impl Kstack {
     }
 }
 
+#[cfg(test)]
+impl Default for Kstack {
+    fn default() -> Self {
+        Self {
+            base: Frame::default(),
+        }
+    }
+}
+
+#[cfg(not(test))]
 impl Drop for Kstack {
     fn drop(&mut self) {
-        unsafe { deallocate_p2frame(self.base, 4) }
+        let range = self.initial_top().wrapping_sub(self.len())..self.initial_top();
+        assert!(
+            !range.contains(&crate::arch::current_stack_ptr()),
+            "trying to deallocate a currently running kstack!"
+        );
+
+        unsafe { crate::memory::deallocate_p2frame(self.base, 4) }
     }
 }
 impl core::fmt::Debug for Kstack {
@@ -797,10 +809,11 @@ impl FdTbl {
             };
             let desc = context_fd.description.read(token.token());
             // TODO: possibly quite slow
-            if let Ok(s) = desc.scheme_ref.upgrade() {
-                if s.scheme_id() == scheme_id && desc.number == scheme_number {
-                    found = Some(context_fd.clone());
-                }
+            if let Ok(s) = desc.scheme_ref.upgrade()
+                && s.scheme_id() == scheme_id
+                && desc.number == scheme_number
+            {
+                found = Some(context_fd.clone());
             }
         });
         found.ok_or(Error::new(EBADF))
@@ -878,18 +891,18 @@ pub fn bulk_insert_fds(
     if descriptions.is_empty() {
         return Ok(0);
     }
-    let files_iter = descriptions
+    let files = descriptions
         .into_iter()
-        .map(|description| FileDescriptor { description });
+        .map(|description| FileDescriptor { description })
+        .collect::<Vec<_>>();
+    let handles: Vec<FileHandle> = payload
+        .usizes()
+        .map(|res| res.map(FileHandle::from))
+        .collect::<Result<_, _>>()?;
+
     let current_lock = context::current();
     let mut current = current_lock.read(token.token());
     let (current, mut token) = current.token_split();
-
-    let handles: Vec<FileHandle> = payload
-        .usizes()
-        .map(|res| res.map(|i| FileHandle::from(i)))
-        .collect::<Result<_, _>>()?;
-    let files = files_iter.collect::<Vec<_>>();
     current.bulk_insert_files(files, &handles, &mut token)?;
     Ok(handles.len())
 }
@@ -945,8 +958,8 @@ impl Node {
         let next_shift = shift.saturating_sub(NODE_BITS);
 
         if let Self::Branch(children) = self {
-            for i in 0..max_idx {
-                let child = match &mut children[i] {
+            for child in children.iter_mut() {
+                let child = match child {
                     Some(child) => child,
                     slot @ None => {
                         let child = FrameAllocated::try_new(if next_shift == 0 {
@@ -1092,32 +1105,22 @@ impl RadixFdTbl {
     }
 
     pub fn get(&self, handle: usize) -> Option<&FileDescriptor> {
-        if handle >= self.allocated_size {
-            return None;
-        }
-        self.root
-            .as_deref()?
-            .get(handle, self.root_shift())?
-            .as_ref()
+        self.get_slot(handle)?.as_ref()
     }
 
     pub fn get_mut(&mut self, handle: usize) -> Option<&mut FileDescriptor> {
-        if handle >= self.allocated_size {
-            return None;
-        }
-        let shift = self.root_shift();
-        self.root.as_deref_mut()?.get_mut(handle, shift)?.as_mut()
+        self.get_slot_mut(handle)?.as_mut()
     }
 
     pub fn get_slot(&self, handle: usize) -> Option<&Option<FileDescriptor>> {
-        if handle >= self.allocated_size {
+        if handle >= self.allocated_size() {
             return None;
         }
         self.root.as_deref()?.get(handle, self.root_shift())
     }
 
     pub fn get_slot_mut(&mut self, handle: usize) -> Option<&mut Option<FileDescriptor>> {
-        if handle >= self.allocated_size {
+        if handle >= self.allocated_size() {
             return None;
         }
         let shift = self.root_shift();
@@ -1171,10 +1174,10 @@ impl RadixFdTbl {
         }
 
         let shift = self.root_shift();
-        if let Some(ref mut root) = self.root {
-            if self.levels > 1 {
-                root.ensure_path(max_index, shift)?;
-            }
+        if let Some(ref mut root) = self.root
+            && self.levels > 1
+        {
+            root.ensure_path(max_index, shift)?;
         }
 
         self.allocated_size = size;

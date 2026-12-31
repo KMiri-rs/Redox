@@ -22,9 +22,6 @@ pub mod ipi;
 /// Paging
 pub mod paging;
 
-/// Page table isolation
-pub mod pti;
-
 /// Initialization and start function
 pub mod start;
 
@@ -42,4 +39,28 @@ pub use ::rmm::x86_64::X8664Arch as CurrentRmmArch;
 // Flags
 pub mod flags {
     pub const FLAG_SINGLESTEP: usize = 1 << 8;
+}
+
+#[cfg(all(miri, feature = "kmiri", not(test)))]
+pub use crate::startup::memory::kmiri::schedule::current_stack_ptr;
+
+#[cfg(not(all(miri, feature = "kmiri", not(test))))]
+#[inline]
+pub fn current_stack_ptr() -> *mut u8 {
+    let ret: *mut u8;
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!(
+            "mov {}, rsp",
+            out(reg) ret,
+            options(nomem, preserves_flags, nostack),
+        );
+        #[cfg(target_arch = "x86")]
+        core::arch::asm!(
+            "mov {}, esp",
+            out(reg) ret,
+            options(nomem, preserves_flags, nostack),
+        );
+    }
+    ret
 }

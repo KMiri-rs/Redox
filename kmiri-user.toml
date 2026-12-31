@@ -1,0 +1,44 @@
+# The fixture is mapped at 0x1000 by usermode_bootstrap.
+[[user.step]]
+check = "0x1000"
+data = "Redox"
+[[user.step]]
+nr = 265 # clock_gettime(CLOCK_MONOTONIC, scratch)
+args = ["4", "0x1100"]
+expect = "0"
+[[user.step]]
+nr = 265 # same call, outside every grant
+args = ["4", "0x2000"]
+expect = "-14"
+[[user.step]]
+check = "0x7fffffffc000" # ten scheme capabilities on x86-64
+hex = "0a00000000000000"
+[[user.step]]
+nr = 265 # mprotect made the metadata read-only
+args = ["4", "0x7fffffffc000"]
+expect = "-14"
+[[user.step]]
+nr = 0x101003da # openat_into2(debug root, "", O_RDWR, fd 3)
+args = ["0x4000000000000001", "0x1000", "0", "0x30000", "3"]
+expect = "3"
+[[user.step]]
+write = "0x1200"
+data = "Redox console OK\n"
+[[user.step]]
+nr = 0x21000004 # write
+args = ["3", "0x1200", "17"]
+expect = "17"
+[[user.step]]
+nr = 0x20000006 # close
+args = ["3"]
+expect = "0"
+[[user.step]]
+nr = 0x101003da # openat_into2 with O_NONBLOCK packed into the length word
+args = ["0x4000000000000001", "0x1000", "0x40000", "0x30000", "4"]
+expect = "4"
+[[user.step]]
+nr = 0x20000006
+args = ["4"]
+expect = "0"
+[[user.step]]
+nr = 65535 # verify ENOSYS and end the test

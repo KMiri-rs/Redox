@@ -59,6 +59,8 @@ unsafe impl<A: Arch> FrameAllocator for BumpAllocator<A> {
 
                 break area.base.add(off);
             };
+            #[cfg(all(miri, feature = "kmiri"))]
+            crate::kmiri::boot_pages::<A>(block, count.data());
             A::write_bytes(A::phys_to_virt(block), 0, req_size);
             Some(block)
         }

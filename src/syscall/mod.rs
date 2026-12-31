@@ -4,6 +4,8 @@
 
 extern crate syscall;
 
+use syscall::O_FCNTL_MASK;
+
 pub use self::syscall::{
     data, error, flag, io, number, ptrace_event, EnvRegisters, FloatRegisters, IntRegisters,
 };
@@ -20,7 +22,7 @@ use self::{
 };
 
 use crate::{
-    context::memory::AddrSpace,
+    context::{file::FileDescription, memory::AddrSpace},
     percpu::PercpuBlock,
     scheme::{
         memory::{MemoryScheme, MemoryType},
@@ -68,32 +70,37 @@ pub fn syscall(
         d: usize,
         e: usize,
         f: usize,
-        g: usize,
+        _g: usize,
         token: &mut CleanLockToken,
     ) -> Result<usize> {
         let fd = FileHandle::from(b);
         //SYS_* is declared in kernel/syscall/src/number.rs
         match a {
-            SYS_WRITE2 => file_op_generic_ext(fd, token, |scheme, _, desc, token| {
-                let flags = if f == usize::MAX {
-                    None
-                } else {
-                    Some(
-                        u32::try_from(f)
-                            .ok()
-                            .and_then(RwFlags::from_bits)
-                            .ok_or(Error::new(EINVAL))?,
+            SYS_WRITE2 => file_op_generic_ext(
+                fd,
+                token,
+                |_, desc| (desc.number, desc.flags),
+                |scheme, (desc_number, desc_flags), token| {
+                    let flags = if f == usize::MAX {
+                        None
+                    } else {
+                        Some(
+                            u32::try_from(f)
+                                .ok()
+                                .and_then(RwFlags::from_bits)
+                                .ok_or(Error::new(EINVAL))?,
+                        )
+                    };
+                    scheme.kwriteoff(
+                        desc_number,
+                        UserSlice::ro(c, d)?,
+                        e as u64,
+                        flags.map_or(desc_flags, |f| FileDescription::rw_flags(desc_flags, f)),
+                        desc_flags,
+                        token,
                     )
-                };
-                scheme.kwriteoff(
-                    desc.number,
-                    UserSlice::ro(c, d)?,
-                    e as u64,
-                    flags.map_or(desc.flags, |f| desc.rw_flags(f)),
-                    desc.flags,
-                    token,
-                )
-            }),
+                },
+            ),
             SYS_WRITE => sys_write(fd, UserSlice::ro(c, d)?, token),
             SYS_FMAP => {
                 let addrspace = AddrSpace::current()?;
@@ -112,40 +119,38 @@ pub fn syscall(
                     })
                 }
             }
-            SYS_READ2 => file_op_generic_ext(fd, token, |scheme, _, desc, token| {
-                let flags = if f == usize::MAX {
-                    None
-                } else {
-                    Some(
-                        u32::try_from(f)
-                            .ok()
-                            .and_then(RwFlags::from_bits)
-                            .ok_or(Error::new(EINVAL))?,
+            SYS_READ2 => file_op_generic_ext(
+                fd,
+                token,
+                |_, desc| (desc.number, desc.flags),
+                |scheme, (desc_number, desc_flags), token| {
+                    let flags = if f == usize::MAX {
+                        None
+                    } else {
+                        Some(
+                            u32::try_from(f)
+                                .ok()
+                                .and_then(RwFlags::from_bits)
+                                .ok_or(Error::new(EINVAL))?,
+                        )
+                    };
+                    scheme.kreadoff(
+                        desc_number,
+                        UserSlice::wo(c, d)?,
+                        e as u64,
+                        flags.map_or(desc_flags, |f| FileDescription::rw_flags(desc_flags, f)),
+                        desc_flags,
+                        token,
                     )
-                };
-                scheme.kreadoff(
-                    desc.number,
-                    UserSlice::wo(c, d)?,
-                    e as u64,
-                    flags.map_or(desc.flags, |f| desc.rw_flags(f)),
-                    desc.flags,
-                    token,
-                )
-            }),
+                },
+            ),
             SYS_READ => sys_read(fd, UserSlice::wo(c, d)?, token),
             SYS_FPATH => file_op_generic(fd, token, |scheme, number, token| {
                 scheme.kfpath(number, UserSlice::wo(c, d)?, token)
             }),
 
-            // TODO: Can't replace yet with std_fs_call, as fstat overrides device ID, but that can
-            // be moved to UserScheme.
-            SYS_FSTAT => fstat(fd, UserSlice::wo(c, d)?, token).map(|()| 0),
-
             SYS_DUP_INTO => {
                 dup_into(fd, FileHandle::from(e), UserSlice::ro(c, d)?, token).map(FileHandle::into)
-            }
-            SYS_DUP2 => {
-                dup2(fd, FileHandle::from(c), UserSlice::ro(d, e)?, token).map(FileHandle::into)
             }
 
             SYS_LSEEK => lseek(fd, c as i64, d, token),
@@ -158,8 +163,6 @@ pub fn syscall(
                     .fevent(number, EventFlags::from_bits_truncate(c), token)?
                     .bits())
             }),
-            SYS_FLINK => flink(fd, UserSlice::ro(c, d)?, token).map(|()| 0),
-            SYS_FRENAME => frename(fd, UserSlice::ro(c, d)?, token).map(|()| 0),
             SYS_FUNMAP => funmap(b, c, token),
 
             // TODO: This can't be removed yet, since the pre-libredox softbuffer crate is a blocker.
@@ -175,12 +178,12 @@ pub fn syscall(
             SYS_CLOSE => close(fd, token).map(|()| 0),
             SYS_CALL => {
                 let flags = CallFlags::from_bits(e & !0xff).ok_or(Error::new(EINVAL))?;
-                if flags.contains(CallFlags::MULTIPLE_FDS) {
-                    if g / core::mem::size_of::<usize>() > 16 {
-                        return Err(Error::new(EINVAL));
-                    };
+                if flags.contains(CallFlags::MULTIPLE_FDS2) {
                     let mut fds = [0_usize; 16];
-                    let fds_slice = UserSlice::ro(b, g)?;
+                    let fds_slice = UserSlice::ro(
+                        b / align_of::<usize>() * align_of::<usize>(),
+                        (b % align_of::<usize>()) * size_of::<usize>(),
+                    )?;
 
                     // TODO: bytemuck/plain
                     let copied = fds_slice.copy_common_bytes_to_slice(unsafe {
@@ -206,16 +209,15 @@ pub fn syscall(
                     )
                 }
             }
-            SYS_OPENAT_INTO => openat_into(
+            SYS_OPENAT_INTO2 => openat_into(
                 fd,
-                UserSlice::ro(c, d)?,
+                UserSlice::ro(c, d & 0xffff)?,
                 e,
-                f as _,
-                FileHandle::from(g),
+                (d & O_FCNTL_MASK) as _,
+                FileHandle::from(f),
                 token,
             )
             .map(FileHandle::into),
-            SYS_UNLINKAT => unlinkat(fd, UserSlice::ro(c, d)?, e, token).map(|()| 0),
             SYS_YIELD => sched_yield(token).map(|()| 0),
             SYS_NANOSLEEP => nanosleep(
                 UserSlice::ro(b, size_of::<TimeSpec>())?,

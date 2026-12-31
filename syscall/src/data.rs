@@ -6,7 +6,7 @@ use core::{
 
 use crate::{
     flag::{EventFlags, MapFlags, PtraceFlags, StdFsCallKind},
-    Error, EINVAL,
+    Error, Result, CPU_SET_WORDS, EINVAL,
 };
 
 #[derive(Copy, Clone, Debug, Default)]
@@ -178,13 +178,22 @@ impl DerefMut for StatVfs {
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
-#[repr(C, packed)]
+#[repr(C)]
 pub struct StdFsCallMeta {
     pub kind: u8, // enum StdFsCallKind
     _rsvd: [u8; 7],
     pub arg1: u64,
     pub arg2: u64,
 }
+
+// Deref and DerefMut expose three aligned words. The reserved bytes fill
+// the gap before arg1, so the wire layout requires no implicit padding.
+const _: () = {
+    assert!(mem::align_of::<StdFsCallMeta>() == mem::align_of::<u64>());
+    assert!(mem::size_of::<StdFsCallMeta>() == 3 * mem::size_of::<u64>());
+    assert!(mem::offset_of!(StdFsCallMeta, arg1) == 8);
+    assert!(mem::offset_of!(StdFsCallMeta, arg2) == 16);
+};
 
 impl StdFsCallMeta {
     pub fn new(kind: StdFsCallKind, arg1: u64, arg2: u64) -> Self {
@@ -236,8 +245,17 @@ impl TimeSpec {
             tv_nsec: (nanos % NANOS_PER_SEC) as i32, // guaranteed to never overflow
         }
     }
+    // TODO: deprecate
     pub fn to_nanos(&self) -> u128 {
         self.tv_sec as u128 * NANOS_PER_SEC + self.tv_nsec as u128
+    }
+    pub fn to_nanos_checked(&self) -> Result<u128> {
+        let tv_sec = u128::try_from(self.tv_sec).ok().ok_or(Error::new(EINVAL))?;
+        let tv_nsec = u128::try_from(self.tv_nsec)
+            .ok()
+            .filter(|s| *s < 1_000_000_000)
+            .ok_or(Error::new(EINVAL))?;
+        Ok(tv_sec * NANOS_PER_SEC + tv_nsec)
     }
 }
 
@@ -257,6 +275,46 @@ impl DerefMut for TimeSpec {
     fn deref_mut(&mut self) -> &mut [u8] {
         unsafe {
             slice::from_raw_parts_mut(self as *mut TimeSpec as *mut u8, mem::size_of::<TimeSpec>())
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[repr(C)]
+pub struct TimeSpecPair(pub [TimeSpec; 2]);
+
+impl TimeSpecPair {
+    pub fn from_nanos(nanos: [u128; 2]) -> Self {
+        Self(nanos.map(TimeSpec::from_nanos))
+    }
+    pub fn to_nanos_checked(&self) -> Result<[u128; 2]> {
+        Ok([self.0[0].to_nanos_checked()?, self.0[1].to_nanos_checked()?])
+    }
+}
+
+impl From<[TimeSpec; 2]> for TimeSpecPair {
+    fn from(value: [TimeSpec; 2]) -> Self {
+        Self(value)
+    }
+}
+
+impl From<TimeSpecPair> for [TimeSpec; 2] {
+    fn from(value: TimeSpecPair) -> [TimeSpec; 2] {
+        value.0
+    }
+}
+
+impl Deref for TimeSpecPair {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        unsafe { slice::from_raw_parts(self.0.as_ptr().cast(), mem::size_of::<TimeSpec>() * 2) }
+    }
+}
+
+impl DerefMut for TimeSpecPair {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        unsafe {
+            slice::from_raw_parts_mut(self.0.as_mut_ptr().cast(), mem::size_of::<TimeSpec>() * 2)
         }
     }
 }
@@ -535,5 +593,60 @@ impl TryFrom<&[u8]> for NumaMemoryPolicy {
         };
         buf.copy_from_slice(value);
         NumaMemoryPolicy::try_from(u32::from_ne_bytes(buf) as u64)
+    }
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct CpuSet {
+    mask: [usize; CPU_SET_WORDS],
+}
+
+fn parts(i: usize) -> (usize, usize) {
+    let a = i / usize::BITS as usize;
+    let b = i % usize::BITS as usize;
+    (a, b)
+}
+
+impl CpuSet {
+    pub fn empty() -> Self {
+        Self {
+            mask: [0; CPU_SET_WORDS],
+        }
+    }
+
+    pub fn all() -> Self {
+        Self {
+            mask: [usize::MAX; CPU_SET_WORDS],
+        }
+    }
+
+    pub fn set(&mut self, i: usize) -> Result<()> {
+        let (a, b) = parts(i);
+        *self.mask.get_mut(a).ok_or(Error::new(EINVAL))? |= 1 << b;
+        Ok(())
+    }
+
+    pub fn clear(&mut self, i: usize) -> Result<()> {
+        let (a, b) = parts(i);
+        *self.mask.get_mut(a).ok_or(Error::new(EINVAL))? &= !(1 << b);
+        Ok(())
+    }
+
+    pub fn contains(&self, i: usize) -> Result<bool> {
+        let (a, b) = parts(i);
+        Ok(*self.mask.get(a).ok_or(Error::new(EINVAL))? & 1 << b != 0)
+    }
+
+    pub fn raw(&self) -> &[usize; CPU_SET_WORDS] {
+        &self.mask
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        unsafe { slice::from_raw_parts(&raw const *self as *const u8, size_of::<Self>()) }
+    }
+
+    pub fn from_raw_mask(mask: [usize; CPU_SET_WORDS]) -> Self {
+        Self { mask }
     }
 }

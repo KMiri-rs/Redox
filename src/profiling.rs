@@ -1,22 +1,27 @@
+#![cfg_attr(
+    not(feature = "profiling"),
+    allow(dead_code, unused_mut, unused_variables)
+)]
 use alloc::{boxed::Box, vec::Vec};
 use core::{
     cell::{SyncUnsafeCell, UnsafeCell},
     mem::size_of,
     sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering},
 };
-#[cfg(target_arch = "x86_64")]
-use rmm::Arch;
 
 #[cfg(feature = "profiling")]
-use crate::arch::{idt::Idt, interrupt::irq::aux_timer};
-
-use crate::{
-    arch::{
-        interrupt::{self, InterruptStack},
-        CurrentRmmArch,
+use {
+    crate::{
+        arch::{idt::Idt, interrupt::irq::aux_timer, CurrentRmmArch},
+        memory::VirtualAddress,
     },
+    rmm::Arch,
+};
+
+#[cfg(target_arch = "x86_64")]
+use crate::arch::interrupt::{self, InterruptStack};
+use crate::{
     cpu_set::LogicalCpuId,
-    memory::VirtualAddress,
     percpu::PercpuBlock,
     syscall::{error::*, usercopy::UserSliceWo},
 };
@@ -240,7 +245,7 @@ unsafe fn walk_ustack(mut bp: usize, buf: &mut [usize; 32], len: &mut usize) {
         // the 16-byte alignedness of bp, and whether the next page is mapped at all.
 
         if bp >= crate::USER_END_OFFSET
-            || bp % 16 > 0
+            || !bp.is_multiple_of(16)
             || !CurrentRmmArch::virt_is_valid(VirtualAddress::new(bp))
         {
             break;
@@ -270,7 +275,6 @@ unsafe fn walk_ustack(mut bp: usize, buf: &mut [usize; 32], len: &mut usize) {
 unsafe fn walk_kstack(mut bp: usize, buf: &mut [usize; 32], len: &mut usize) {
     // Runs inside an NMI handler!
 
-    #[expect(clippy::needless_range_loop)]
     for i in *len..32 {
         if bp < CurrentRmmArch::PHYS_OFFSET
             || bp.saturating_add(16) >= CurrentRmmArch::PHYS_OFFSET + crate::PML4_SIZE
@@ -398,9 +402,12 @@ pub fn maybe_run_profiling_helper_forever(cpu_id: LogicalCpuId) {
     #[cfg(target_arch = "x86_64")]
     unsafe {
         for i in 33..255 {
-            crate::arch::idt::IDTS
-                .write()
-                .get_mut(&cpu_id)
+            crate::percpu::get_percpu_block(cpu_id)
+                .unwrap()
+                .misc_arch_info
+                .idt
+                .lock()
+                .as_mut()
                 .unwrap()
                 .entries[i]
                 .set_func(crate::arch::interrupt::ipi::wakeup);
@@ -432,7 +439,7 @@ pub fn maybe_setup_timer(idt: &mut Idt, cpu_id: LogicalCpuId) {
         return;
     }
     idt.entries[32].set_func(aux_timer);
-    idt.set_reserved_mut(32, true);
+    idt.set_reserved(32, true);
 }
 #[cfg(feature = "profiling")]
 pub static DBG_ID_MAP: crate::sync::RwLock<

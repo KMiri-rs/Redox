@@ -4,7 +4,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::sync::ordered::{Mutex, L4};
 use spin::Once;
 
-use syscall::{data::GlobalSchemes, EOPNOTSUPP};
+use syscall::data::GlobalSchemes;
+#[cfg(not(target_arch = "x86_64"))]
+use syscall::EOPNOTSUPP;
 
 use crate::{
     acpi::{RxsdtEnum, RXSDT_ENUM},
@@ -14,7 +16,7 @@ use crate::{
 };
 
 use crate::syscall::{
-    error::{Error, Result, EACCES, EBADFD, EINVAL, EIO, ENOENT},
+    error::{Error, Result, EACCES, EBADFD, EINVAL, ENOENT},
     flag::{AcpiVerb, CallFlags, EventFlags},
     usercopy::UserSliceRw,
 };
@@ -145,7 +147,7 @@ impl KernelScheme for AcpiScheme {
             .map_err(|_| Error::new(EINVAL))?
             .map(HandleBits::from_bits_retain);
         let verb = metadata
-            .get(0)
+            .first()
             .copied()
             .and_then(AcpiVerb::try_from_raw)
             .ok_or(Error::new(EINVAL))?;
@@ -172,7 +174,7 @@ impl KernelScheme for AcpiScheme {
                 }
                 #[cfg(target_arch = "x86_64")]
                 {
-                    use crate::arch::misc::MsrFault;
+                    use crate::{arch::misc::MsrFault, syscall::error::EIO};
 
                     let register = *metadata.get(1).ok_or(Error::new(EINVAL))? as u32;
 
