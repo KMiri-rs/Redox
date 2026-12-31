@@ -83,7 +83,12 @@ pub(super) fn enter() -> ! {
         position.pc = (*stack).instr_pointer();
         position.sp = (*stack).stack_pointer();
         #[cfg(kmiri_program)]
-        let client = redox_console::paired() && position.pc == redox_console::CLIENT_PC;
+        let client = redox_console::paired()
+            && if redox_console::library_fork() {
+                position.pc != 0x1040
+            } else {
+                position.pc == redox_console::CLIENT_PC
+            };
         #[cfg(not(kmiri_program))]
         let client = false;
         if !client {
@@ -97,9 +102,19 @@ pub(super) fn enter() -> ! {
             match entry.kind {
                 0 => {
                     let nr = entry.words[0];
+                    // Bootstrap service request, not a Redox syscall number.
+                    #[cfg(kmiri_program)]
+                    if nr == 0xfffd && redox_console::library_fork() && !client {
+                        position.values[0] = syscall::Error::mux(fork_task(&position, &mut token));
+                        continue;
+                    }
                     position.values[0] = crate::arch::dispatch_user_call(stack, entry.words);
                     #[cfg(kmiri_program)]
-                    if nr == 0xfffe && redox_console::paired() && !client {
+                    if nr == 0xfffe
+                        && redox_console::paired()
+                        && !redox_console::library_fork()
+                        && !client
+                    {
                         assert_eq!(position.values[0], (-38isize) as usize);
                         for index in 0..redox_console::client_count() {
                             start_client(index + 1 == redox_console::client_count(), &mut token);
@@ -133,10 +148,50 @@ pub(super) fn enter() -> ! {
 
 #[cfg(kmiri_program)]
 pub(super) fn register() {
-    if redox_console::paired() {
+    if redox_console::paired() && !redox_console::library_fork() {
         kmiri_user::executable(redox_console::client, redox_console::CLIENT_PC);
     }
     kmiri_user::start(redox_console::main);
+}
+
+// Single-threaded bootstrap process service. The child resumes at the
+// caller's post-call label with a zero result, not at a registered program.
+#[cfg(kmiri_program)]
+fn fork_task(pos: &Position, token: &mut CleanLockToken) -> syscall::Result<usize> {
+    extern "C" fn resume_child() {}
+
+    let (space, files, uid, gid) = {
+        let current = context::current();
+        let mut guard = current.read(token.token());
+        let (parent, mut inner) = guard.token_split();
+        let files = parent.files.read(inner.token()).try_clone()?;
+        (
+            parent.addr_space()?.clone(),
+            files,
+            parent.euid,
+            parent.egid,
+        )
+    };
+    let copy = space.try_clone(token)?;
+    let child = context::spawn(true, None, resume_child, token)?;
+    let (pid, empty) = {
+        let mut guard = child.write(token.token());
+        let (task, mut inner) = guard.token_split();
+        let old = task.set_addr_space(Some((copy, inner.token())));
+        *task.files.write(inner.token()) = files;
+        task.euid = uid;
+        task.egid = gid;
+        task.pid = task.debug_id as usize;
+        let regs = task.regs_mut().unwrap();
+        regs.set_instr_pointer(pos.pc);
+        regs.set_stack_pointer(pos.sp);
+        task.status = context::Status::Runnable;
+        (task.pid, old)
+    };
+    drop(empty);
+    context::wakeup_context(&child, None, &mut token.downgrade());
+    println!("Redox fork child runnable pid={pid}");
+    Ok(pid)
 }
 
 #[cfg(kmiri_program)]

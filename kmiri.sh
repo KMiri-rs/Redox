@@ -167,7 +167,11 @@ else
         expected=$((2 * (clients + 1)))
         if [[ $REDOX_KMIRI_CASE == relibc/unistd/pipe ]]; then
             expected=4
-            [[ $(grep -Fxc 'Redox pipe child runnable' "$tmp/out") == 2 ]]
+            if [[ ${REDOX_LIBC_MODE:-} == original ]]; then
+                [[ $(grep -Ec '^Redox fork child runnable pid=[1-9][0-9]*$' "$tmp/out") == 2 ]]
+            else
+                [[ $(grep -Fxc 'Redox pipe child runnable' "$tmp/out") == 2 ]]
+            fi
         fi
         [[ $(grep -Fxc "Redox scheme client runnable" "$tmp/out" || true) == "$((2 * clients))" ]]
         [[ $(grep -Fxc "Redox user syscalls OK" "$tmp/out") == "$expected" ]]
