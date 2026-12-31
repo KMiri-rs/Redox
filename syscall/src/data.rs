@@ -178,13 +178,22 @@ impl DerefMut for StatVfs {
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
-#[repr(C, packed)]
+#[repr(C)]
 pub struct StdFsCallMeta {
     pub kind: u8, // enum StdFsCallKind
     _rsvd: [u8; 7],
     pub arg1: u64,
     pub arg2: u64,
 }
+
+// Deref and DerefMut expose three aligned words. The reserved bytes fill
+// the gap before arg1, so the wire layout requires no implicit padding.
+const _: () = {
+    assert!(mem::align_of::<StdFsCallMeta>() == mem::align_of::<u64>());
+    assert!(mem::size_of::<StdFsCallMeta>() == 3 * mem::size_of::<u64>());
+    assert!(mem::offset_of!(StdFsCallMeta, arg1) == 8);
+    assert!(mem::offset_of!(StdFsCallMeta, arg2) == 16);
+};
 
 impl StdFsCallMeta {
     pub fn new(kind: StdFsCallKind, arg1: u64, arg2: u64) -> Self {
