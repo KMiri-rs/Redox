@@ -379,8 +379,10 @@ pub(crate) fn observe_exit(token: &mut CleanLockToken) {
     if redox_console::threaded() {
         let tasks: alloc::vec::Vec<_> = context::contexts(token.downgrade()).iter()
             .filter(|t| !context::is_current(&t.0)).cloned().collect();
-        if tasks.iter().any(|t| t.0.read(token.token()).wake.is_some()) {
-            unsafe { crate::arch::interrupt::enable_and_halt() };
+        let deadline = tasks.iter().filter_map(|t| t.0.read(token.token()).wake).min();
+        drop(tasks);
+        if let Some(deadline) = deadline {
+            super::schedule::wait_until(deadline);
             return;
         }
         assert!(CHILDREN.lock().is_empty());

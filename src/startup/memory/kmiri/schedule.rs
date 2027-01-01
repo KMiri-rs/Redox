@@ -57,6 +57,10 @@ fn main(arg: usize) {
     // Transfer ownership of the active stack to the BSP idle context.
     let Boot { stack, bootstrap } = *unsafe { Box::from_raw(arg as *mut Boot) };
     if let Some(bootstrap) = bootstrap {
+        #[cfg(kmiri_program)]
+        if redox_console::threaded() {
+            unsafe { kern_miri_register_irq_entry(timer) };
+        }
         crate::startup::kmain(bootstrap, stack);
     }
     let mut token = unsafe { CleanLockToken::new() };
@@ -138,6 +142,17 @@ pub(crate) unsafe fn resume(id: usize) {
     unsafe {
         kern_miri_context_switch(id);
         context::switch_finish_hook();
+    }
+}
+
+/// The idle loop calls this with interrupts masked after the scheduler
+/// has queued each blocked context with its absolute monotonic deadline.
+#[cfg(kmiri_program)]
+pub(super) fn wait_until(deadline: u128) {
+    unsafe {
+        kern_miri_timer_set(deadline.try_into().unwrap());
+        super::wait_for_interrupt(true);
+        super::irq_disable();
     }
 }
 
