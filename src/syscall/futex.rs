@@ -32,19 +32,22 @@ use crate::syscall::{
 
 use super::usercopy::UserSlice;
 
-// Physical address used as key, required if synchronizing across address spaces
-// (necessitates MAP_SHARED since CoW would invalidate this address).
-type FutexList = HashMap<PhysicalAddress, Vec<FutexEntry>>;
+// A fork can replace the parent's private frame while a thread sleeps.
+// The waiter holds its address space alive until it removes its entry.
+// Explicitly shared mappings still synchronize across address spaces.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum FutexKey {
+    Private { space: usize, addr: usize },
+    Shared(PhysicalAddress),
+}
+
+type FutexList = HashMap<FutexKey, Vec<FutexEntry>>;
 
 pub struct FutexEntry {
     // Context to wake up, and compare address spaces.
     context_lock: Weak<ContextLock>,
 }
 
-// TODO: Process-private futexes? In that case, put the futex table in each AddrSpace, or just
-// implement that fully in userspace. Although futex is probably the best API for process-shared
-// POSIX synchronization primitives, a local hash table and wait-for-thread kernel APIs (e.g.
-// lwp_park/lwp_unpark from NetBSD) could be a simpler replacement.
 static FUTEXES: Mutex<L1, FutexList> =
     Mutex::new(FutexList::with_hasher(DefaultHashBuilder::new()));
 
@@ -119,6 +122,16 @@ pub fn futex(
     let target_physaddr = validate_and_translate_virt(&addr_space_guard, target_virtaddr)
         .ok_or(Error::new(EFAULT))?;
 
+    let key = match addr_space_guard.grants.contains(page) {
+        Some((_, info)) if matches!(info.provider, Provider::Allocated { .. }) => {
+            FutexKey::Private {
+                space: Arc::as_ptr(&current_addrsp).addr(),
+                addr,
+            }
+        }
+        _ => FutexKey::Shared(target_physaddr),
+    };
+
     match op {
         // TODO: FUTEX_WAIT_MULTIPLE?
         FUTEX_WAIT | FUTEX_WAIT64 => {
@@ -147,11 +160,10 @@ pub fn futex(
                     // Do not return early until rollback handled
                 }
 
-                // Target target_physaddr
                 let futexes = FUTEXES.lock(token.token());
                 let (mut futexes, mut lock_token) = futexes.into_split();
                 futexes
-                    .entry(target_physaddr)
+                    .entry(key)
                     .or_insert_with(Vec::new)
                     .push(FutexEntry {
                         context_lock: Arc::downgrade(&context_lock),
@@ -211,7 +223,7 @@ pub fn futex(
                 {
                     // The value or physical address is changed before switching, rollback
                     // TODO: Changing physical address should still be allowed, but our futex can't handle remap
-                    if let Entry::Occupied(futexes_entry) = futexes.entry(target_physaddr) {
+                    if let Entry::Occupied(futexes_entry) = futexes.entry(key) {
                         if let Some(futex) = remove_futex_entry(futexes_entry) {
                             drop(futexes);
                             if let Some(ctx) = futex.context_lock.upgrade() {
@@ -239,7 +251,7 @@ pub fn futex(
             let awaken_by_futex_wake = {
                 let mut futexes_lock = FUTEXES.lock(token.token());
                 let (futexes_map, _) = futexes_lock.token_split();
-                match futexes_map.entry(target_physaddr) {
+                match futexes_map.entry(key) {
                     Entry::Occupied(futexes) => remove_futex_entry(futexes).is_none(),
                     Entry::Vacant(_) => true,
                 }
@@ -273,7 +285,7 @@ pub fn futex(
                 let mut futexes_map = FUTEXES.lock(token.token());
                 let (futexes_map, mut token) = futexes_map.token_split();
 
-                if let Entry::Occupied(mut futexes_entry) = futexes_map.entry(target_physaddr) {
+                if let Entry::Occupied(mut futexes_entry) = futexes_map.entry(key) {
                     let futexes = futexes_entry.get_mut();
                     // TODO: Use something like retain, once it is possible to tell it when to stop iterating...
                     while !futexes.is_empty() && woken < val {
@@ -298,7 +310,7 @@ pub fn futex(
 }
 
 fn remove_futex_entry(
-    mut futexes_entry: OccupiedEntry<'_, PhysicalAddress, Vec<FutexEntry>>,
+    mut futexes_entry: OccupiedEntry<'_, FutexKey, Vec<FutexEntry>>,
 ) -> Option<FutexEntry> {
     let current_lock = context::current();
     let futexes = futexes_entry.get_mut();
