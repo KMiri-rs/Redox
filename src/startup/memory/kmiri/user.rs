@@ -23,6 +23,8 @@ struct Entry {
 }
 
 unsafe extern "Rust" {
+    #[cfg(kmiri_program)]
+    fn kern_miri_user_fork(parent: usize, child: usize);
     fn kern_miri_user_step(ctx: usize, pos: *mut Position, why: *mut Entry);
     fn kern_miri_copy(dst: *mut u8, src: *const u8, len: usize, fault: *mut usize) -> usize;
 }
@@ -105,7 +107,7 @@ pub(super) fn enter() -> ! {
                     // Bootstrap service request, not a Redox syscall number.
                     #[cfg(kmiri_program)]
                     if nr == 0xfffd && redox_console::library_fork() && !client {
-                        position.values[0] = syscall::Error::mux(fork_task(&position, &mut token));
+                        position.values[0] = syscall::Error::mux(fork_task(id, &position, &mut token));
                         continue;
                     }
                     position.values[0] = crate::arch::dispatch_user_call(stack, entry.words);
@@ -157,7 +159,7 @@ pub(super) fn register() {
 // Single-threaded bootstrap process service. The child resumes at the
 // caller's post-call label with a zero result, not at a registered program.
 #[cfg(kmiri_program)]
-fn fork_task(pos: &Position, token: &mut CleanLockToken) -> syscall::Result<usize> {
+fn fork_task(parent_id: usize, pos: &Position, token: &mut CleanLockToken) -> syscall::Result<usize> {
     extern "C" fn resume_child() {}
 
     let (space, files, uid, gid) = {
@@ -189,6 +191,7 @@ fn fork_task(pos: &Position, token: &mut CleanLockToken) -> syscall::Result<usiz
         (task.pid, old)
     };
     drop(empty);
+    unsafe { kern_miri_user_fork(parent_id, pid) };
     context::wakeup_context(&child, None, &mut token.downgrade());
     println!("Redox fork child runnable pid={pid}");
     Ok(pid)
