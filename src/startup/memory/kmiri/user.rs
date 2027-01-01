@@ -24,6 +24,10 @@ struct Entry {
 
 unsafe extern "Rust" {
     #[cfg(kmiri_program)]
+    fn kern_miri_user_end(ctx: usize);
+    #[cfg(kmiri_program)]
+    fn kern_miri_user_thread(parent: usize, child: usize);
+    #[cfg(kmiri_program)]
     fn kern_miri_user_fork(parent: usize, child: usize);
     fn kern_miri_user_step(ctx: usize, pos: *mut Position, why: *mut Entry);
     fn kern_miri_copy(dst: *mut u8, src: *const u8, len: usize, fault: *mut usize) -> usize;
@@ -106,7 +110,27 @@ pub(super) fn enter() -> ! {
                     let nr = entry.words[0];
                     // Bootstrap service request, not a Redox syscall number.
                     #[cfg(kmiri_program)]
-                    if nr == 0xfffd && redox_console::library_fork() && !client {
+                    if redox_console::threaded() && (0xfffa..=0xfffc).contains(&nr) {
+                        let result = match nr {
+                            0xfffc => start_thread(id, &position, &mut token),
+                            0xfffb => wait_child(entry.words[1], entry.words[2], &mut token),
+                            0xfffa => {
+                                let mut children = CHILDREN.lock();
+                                let (_, _, status) = children.iter_mut()
+                                    .find(|(pid, _, _)| *pid == id).expect("unknown child exit");
+                                *status = Some((entry.words[1] & 255) << 8);
+                                drop(children);
+                                println!("Redox child {id} exited status={}", entry.words[1]);
+                                kern_miri_user_end(id);
+                                crate::syscall::process::exit_this_context(None, &mut token);
+                            }
+                            _ => unreachable!(),
+                        };
+                        position.values[0] = syscall::Error::mux(result);
+                        continue;
+                    }
+                    #[cfg(kmiri_program)]
+                    if nr == 0xfffd && redox_console::library_fork() && (!client || redox_console::threaded()) {
                         position.values[0] = syscall::Error::mux(fork_task(id, &position, &mut token));
                         continue;
                     }
@@ -125,6 +149,8 @@ pub(super) fn enter() -> ! {
                     if nr == 0xffff {
                         assert_eq!(position.values[0], (-38isize) as usize);
                         println!("Redox user syscalls OK");
+                        #[cfg(kmiri_program)]
+                        if redox_console::threaded() { kern_miri_user_end(id); }
                         #[cfg(kmiri_program)]
                         crate::syscall::process::exit_this_context(None, &mut token);
                         #[cfg(not(kmiri_program))]
@@ -156,7 +182,72 @@ pub(super) fn register() {
     kmiri_user::start(redox_console::main);
 }
 
-// Single-threaded bootstrap process service. The child resumes at the
+// A successful wait consumes one child. Context memory is released by
+// observe_exit once the scheduler has switched off the departing stack.
+#[cfg(kmiri_program)]
+static CHILDREN: spin::Mutex<alloc::vec::Vec<(usize, usize, Option<usize>)>> =
+    spin::Mutex::new(alloc::vec::Vec::new());
+
+#[cfg(kmiri_program)]
+fn process_id(token: &mut CleanLockToken) -> usize {
+    let current = context::current();
+    let task = current.read(token.token());
+    if task.pid == 0 { task.debug_id as usize } else { task.pid }
+}
+
+#[cfg(kmiri_program)]
+fn wait_child(pid: usize, flags: usize, token: &mut CleanLockToken) -> syscall::Result<usize> {
+    let owner = process_id(token);
+    loop {
+        {
+            let mut children = CHILDREN.lock();
+            let i = children.iter().position(|&(p, parent, _)| p == pid && parent == owner)
+                .ok_or(syscall::Error::new(syscall::ECHILD))?;
+            if let Some(status) = children[i].2 {
+                children.swap_remove(i);
+                println!("Redox waitpid reaped {pid}");
+                return Ok(pid | (status << 32));
+            }
+            if flags != 0 {
+                return Ok(0);
+            }
+        }
+        context::switch(token);
+    }
+}
+
+#[cfg(kmiri_program)]
+fn start_thread(id: usize, pos: &Position, token: &mut CleanLockToken) -> syscall::Result<usize> {
+    extern "C" fn resume_worker() {}
+    let owner = process_id(token);
+    let (space, files, uid, gid) = {
+        let current = context::current();
+        let task = current.read(token.token());
+        (task.addr_space()?.clone(), task.files.clone(), task.euid, task.egid)
+    };
+    let worker = context::spawn(true, None, resume_worker, token)?;
+    let (tid, empty) = {
+        let mut guard = worker.write(token.token());
+        let (task, mut inner) = guard.token_split();
+        let old = task.set_addr_space(Some((space, inner.token())));
+        task.files = files;
+        task.euid = uid;
+        task.egid = gid;
+        task.pid = owner;
+        let regs = task.regs_mut().unwrap();
+        regs.set_instr_pointer(pos.pc);
+        regs.set_stack_pointer(pos.sp);
+        task.status = context::Status::Runnable;
+        (task.debug_id as usize, old)
+    };
+    drop(empty);
+    unsafe { kern_miri_user_thread(id, tid) };
+    context::wakeup_context(&worker, None, &mut token.downgrade());
+    println!("Redox worker {tid} in process {owner}");
+    Ok(tid)
+}
+
+// Bootstrap process service. The child resumes at the
 // caller's post-call label with a zero result, not at a registered program.
 #[cfg(kmiri_program)]
 fn fork_task(parent_id: usize, pos: &Position, token: &mut CleanLockToken) -> syscall::Result<usize> {
@@ -191,6 +282,10 @@ fn fork_task(parent_id: usize, pos: &Position, token: &mut CleanLockToken) -> sy
         (task.pid, old)
     };
     drop(empty);
+    if redox_console::threaded() {
+        let owner = process_id(token);
+        CHILDREN.lock().push((pid, owner, None));
+    }
     unsafe { kern_miri_user_fork(parent_id, pid) };
     context::wakeup_context(&child, None, &mut token.downgrade());
     println!("Redox fork child runnable pid={pid}");
@@ -281,6 +376,15 @@ fn start_client(last: bool, token: &mut CleanLockToken) {
 pub(crate) fn observe_exit(token: &mut CleanLockToken) {
     use core::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     static BASELINE: AtomicUsize = AtomicUsize::new(0);
+    if redox_console::threaded() {
+        let tasks: alloc::vec::Vec<_> = context::contexts(token.downgrade()).iter()
+            .filter(|t| !context::is_current(&t.0)).cloned().collect();
+        if tasks.iter().any(|t| t.0.read(token.token()).wake.is_some()) {
+            unsafe { crate::arch::interrupt::enable_and_halt() };
+            return;
+        }
+        assert!(CHILDREN.lock().is_empty());
+    }
     let tasks = 1 + redox_console::client_count();
     for remaining in (1..=tasks).rev() {
         let task = {

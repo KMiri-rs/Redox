@@ -37,10 +37,10 @@ case "${1:-}" in
         if [[ $1 == program ]]; then
             export REDOX_KMIRI_CASE="${2:-console}"
             case "$REDOX_KMIRI_CASE" in
-                console|scheme/socket|scheme/ipc|relibc/fcntl/create|relibc/unistd/dup|relibc/unistd/fsync|relibc/unistd/ftruncate|scheme/live|scheme/live-disconnect|scheme/live-offsets|scheme/record|scheme/replies|scheme/offsets|scheme/disconnect|acid/efault|os-test/basic/time/clock_gettime|relibc/sys_mman/mmap|relibc/time/gettimeofday|relibc/unistd/fork|relibc/unistd/pipe|relibc/unistd/write) ;;
+                console|scheme/socket|scheme/ipc|relibc/fcntl/create|relibc/unistd/dup|relibc/unistd/fsync|relibc/unistd/ftruncate|scheme/live|scheme/live-disconnect|scheme/live-offsets|scheme/record|scheme/replies|scheme/offsets|scheme/disconnect|acid/efault|os-test/basic/time/clock_gettime|relibc/sys_mman/mmap|relibc/time/gettimeofday|relibc/pthread/thread_fork|relibc/unistd/fork|relibc/unistd/pipe|relibc/unistd/write) ;;
                 *) echo "Unknown Redox program: $REDOX_KMIRI_CASE" >&2; exit 2 ;;
             esac
-            if [[ $REDOX_KMIRI_CASE == relibc/unistd/fork && ${REDOX_LIBC_MODE:-} != original ]]; then
+            if [[ $REDOX_KMIRI_CASE =~ ^relibc/(unistd/fork|pthread/thread_fork)$ && ${REDOX_LIBC_MODE:-} != original ]]; then
                 echo "fork requires REDOX_LIBC_MODE=original" >&2
                 exit 2
             fi
@@ -67,11 +67,11 @@ case "${1:-}" in
                 sed -i 's/^total_mem_size = .*/total_mem_size = 0x10000000\nuser_stack_size = 0x800000/' "$machine"
             fi
             if [[ ${REDOX_LIBC_MODE:-} == original ]]; then
-                if [[ $REDOX_KMIRI_CASE =~ ^relibc/unistd/(fork|pipe)$ && -z ${MIRI:-} ]]; then
+                if [[ $REDOX_KMIRI_CASE =~ ^relibc/(unistd/(fork|pipe)|pthread/thread_fork)$ && -z ${MIRI:-} ]]; then
                     MIRI=$(../tool/rustc-frame/build.sh)
                     export MIRI
                 fi
-                python3 relibc/kmiri/prepare.py "$tmp" "$live"
+                python3 -B relibc/kmiri/prepare.py "$tmp" "$live"
                 export RELIBC_COMMIT_HASH=$(git -C relibc rev-parse HEAD)
             fi
             export CARGO_TARGET_DIR="$PWD/target"
@@ -173,6 +173,12 @@ else
             [[ $(grep -Exc 'SQE [0-9a-f]{138}' "$tmp/out") == 14 ]]
         fi
         expected=$((2 * (clients + 1)))
+        if [[ $REDOX_KMIRI_CASE == relibc/pthread/thread_fork ]]; then
+            expected=10
+            [[ $(grep -c '^Redox worker ' "$tmp/out") == 8 ]]
+            [[ $(grep -c '^Redox child .* exited status=0$' "$tmp/out") == 24 ]]
+            [[ $(grep -c '^Redox waitpid reaped ' "$tmp/out") == 24 ]]
+        fi
         if [[ $REDOX_KMIRI_CASE =~ ^relibc/unistd/(fork|pipe)$ ]]; then
             expected=4
             if [[ ${REDOX_LIBC_MODE:-} == original ]]; then
