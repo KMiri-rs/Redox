@@ -36,13 +36,21 @@ case "${1:-}" in
         cat kmiri.toml >"$machine"
         if [[ $1 == program ]]; then
             export REDOX_KMIRI_CASE="${2:-console}"
-            case "$REDOX_KMIRI_CASE" in
-                console|scheme/socket|scheme/ipc|relibc/fcntl/create|relibc/unistd/dup|relibc/unistd/fsync|relibc/unistd/ftruncate|scheme/live|scheme/live-disconnect|scheme/live-offsets|scheme/record|scheme/replies|scheme/offsets|scheme/disconnect|acid/efault|os-test/basic/time/clock_gettime|relibc/sys_mman/mmap|relibc/time/gettimeofday|relibc/pthread/thread_fork|relibc/pthread/main_fork|relibc/unistd/fork|relibc/unistd/pipe|relibc/unistd/write) ;;
-                *) echo "Unknown Redox program: $REDOX_KMIRI_CASE" >&2; exit 2 ;;
-            esac
-            if [[ $REDOX_KMIRI_CASE =~ ^relibc/(unistd/fork|pthread/(thread_fork|main_fork))$ && ${REDOX_LIBC_MODE:-} != original ]]; then
-                echo "fork requires REDOX_LIBC_MODE=original" >&2
-                exit 2
+            eval "$(python3 -B redox-os/scripts/kmiri-case.py --shell-env "$REDOX_KMIRI_CASE")"
+            if [[ ${MANIFEST_KNOWN:-false} == true ]]; then
+                if [[ ${MANIFEST_REQUIRES_ORIGINAL:-false} == true && ${REDOX_LIBC_MODE:-} != original ]]; then
+                    echo "$REDOX_KMIRI_CASE requires REDOX_LIBC_MODE=original" >&2
+                    exit 2
+                fi
+            else
+                case "$REDOX_KMIRI_CASE" in
+                    console|scheme/socket|scheme/ipc|scheme/live|scheme/live-disconnect|scheme/live-offsets|scheme/record|scheme/replies|scheme/offsets|scheme/disconnect|relibc/pthread/main_fork|relibc/unistd/fork) ;;
+                    *) echo "Unknown Redox program: $REDOX_KMIRI_CASE" >&2; exit 2 ;;
+                esac
+                if [[ $REDOX_KMIRI_CASE =~ ^relibc/(unistd/fork|pthread/main_fork)$ && ${REDOX_LIBC_MODE:-} != original ]]; then
+                    echo "fork requires REDOX_LIBC_MODE=original" >&2
+                    exit 2
+                fi
             fi
             # Keep the standalone kernel manifest independent of the parent checkout.
             programs=$(realpath ../user-programs)
@@ -54,10 +62,15 @@ case "${1:-}" in
             sed "/^\[dependencies\]/a redox-console = { path = \"$programs/redox\" }\nkmiri-user = { path = \"$programs/kmiri-user\" }" Cargo.toml >"$tmp/Cargo.toml"
             sed -i "s|path = \"syscall\"|path = \"$PWD/syscall\"|" "$tmp/Cargo.toml"
             live=false
-            case "$REDOX_KMIRI_CASE" in
-                scheme/live*|relibc/fcntl/create|relibc/unistd/dup|relibc/unistd/fsync|relibc/unistd/ftruncate) live=true ;;
-            esac
+            if [[ ${MANIFEST_KNOWN:-false} == true ]]; then
+                live=${MANIFEST_LIVE:-false}
+            else
+                case "$REDOX_KMIRI_CASE" in
+                    scheme/live*) live=true ;;
+                esac
+            fi
             if $live; then
+                export REDOX_KMIRI_LIVE=1
                 if [[ -z ${MIRI:-} ]]; then
                     (cd ../kmiri && cargo build --release --bin miri)
                     export MIRI=$(realpath ../kmiri/target/release/miri)
@@ -67,7 +80,7 @@ case "${1:-}" in
                 sed -i 's/^total_mem_size = .*/total_mem_size = 0x10000000\nuser_stack_size = 0x800000/' "$machine"
             fi
             if [[ ${REDOX_LIBC_MODE:-} == original ]]; then
-                if [[ $REDOX_KMIRI_CASE =~ ^relibc/(unistd/(fork|pipe)|pthread/(thread_fork|main_fork))$ && -z ${MIRI:-} ]]; then
+                if [[ (${MANIFEST_LIBRARY_FORK:-false} == true || $REDOX_KMIRI_CASE =~ ^relibc/(unistd/fork|pthread/main_fork)$) && -z ${MIRI:-} ]]; then
                     MIRI=$(../tool/rustc-frame/build.sh)
                     export MIRI
                 fi
@@ -165,10 +178,14 @@ else
             [[ $(grep -Fxc "Hello World!" "$tmp/out") == 2 ]]
         fi
         clients=0
-        case "$REDOX_KMIRI_CASE" in
-            scheme/ipc|relibc/fcntl/create|relibc/unistd/dup|relibc/unistd/fsync|relibc/unistd/ftruncate|scheme/live|scheme/live-disconnect|scheme/record|scheme/replies|scheme/disconnect) clients=1 ;;
-            scheme/offsets|scheme/live-offsets) clients=2 ;;
-        esac
+        if [[ ${MANIFEST_KNOWN:-false} == true ]]; then
+            clients=${MANIFEST_SCHEME_CLIENTS:-0}
+        else
+            case "$REDOX_KMIRI_CASE" in
+                scheme/ipc|scheme/live|scheme/live-disconnect|scheme/record|scheme/replies|scheme/disconnect) clients=1 ;;
+                scheme/offsets|scheme/live-offsets) clients=2 ;;
+            esac
+        fi
         if [[ $REDOX_KMIRI_CASE == scheme/record ]]; then
             [[ $(grep -Exc 'SQE [0-9a-f]{138}' "$tmp/out") == 14 ]]
         fi
