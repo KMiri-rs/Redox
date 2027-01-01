@@ -103,13 +103,16 @@ enum ParsedCqe {
     },
     ResponseWithMultipleFds {
         tag: u32,
+        #[cfg_attr(kmiri_program, expect(dead_code, reason = "the bootstrap does not consume this CQE field or variant"))]
         num_fds: usize,
     },
     ObtainFd {
         tag: u32,
+        #[cfg_attr(kmiri_program, expect(dead_code, reason = "the bootstrap does not consume this CQE field or variant"))]
         flags: FobtainFdFlags,
         dst_fd_or_ptr: usize,
     },
+    #[cfg_attr(kmiri_program, expect(dead_code, reason = "the bootstrap does not consume this CQE field or variant"))]
     ProvideMmap {
         tag: u32,
         offset: u64,

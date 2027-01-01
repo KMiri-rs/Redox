@@ -271,6 +271,7 @@ impl Context {
         Ok(this)
     }
 
+    #[cfg_attr(kmiri_program, expect(dead_code, reason = "KMiri switches at explicit scheduling points"))]
     pub fn is_preemptable(&self) -> bool {
         self.preempt_locks == 0
     }

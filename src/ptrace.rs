@@ -40,6 +40,7 @@ impl SessionData {
 
     /// Override the breakpoint for the specified tracee. Pass `None` to clear
     /// breakpoint.
+    #[cfg_attr(kmiri_program, expect(dead_code, reason = "the bootstrap does not mount the debugger interface"))]
     pub fn set_breakpoint(&mut self, flags: Option<PtraceFlags>) {
         self.breakpoint = flags.map(|flags| Breakpoint {
             reached: false,
@@ -49,11 +50,13 @@ impl SessionData {
 
     /// Returns true if the breakpoint is reached, or if there isn't a
     /// breakpoint
+    #[cfg_attr(kmiri_program, expect(dead_code, reason = "the bootstrap does not mount the debugger interface"))]
     pub fn is_reached(&self) -> bool {
         self.breakpoint.as_ref().map(|b| b.reached).unwrap_or(false)
     }
 
     /// Used for getting the flags in fevent
+    #[cfg_attr(kmiri_program, expect(dead_code, reason = "the bootstrap does not mount the debugger interface"))]
     pub fn session_fevent_flags(&self) -> EventFlags {
         let mut flags = EventFlags::empty();
 
@@ -65,6 +68,7 @@ impl SessionData {
     }
 
     /// Poll events, return the amount read. This drains events from the queue.
+    #[cfg_attr(kmiri_program, expect(dead_code, reason = "the bootstrap does not mount the debugger interface"))]
     pub fn recv_events(&mut self, out: &mut [PtraceEvent]) -> usize {
         let len = cmp::min(out.len(), self.events.len());
         for (dst, src) in out.iter_mut().zip(self.events.drain(..len)) {
@@ -88,6 +92,7 @@ impl Session {
             .as_ref()?
             .upgrade()
     }
+    #[cfg_attr(kmiri_program, expect(dead_code, reason = "the bootstrap does not mount the debugger interface"))]
     pub fn new(file_id: usize) -> Arc<Session> {
         Arc::new(Session {
             data: Mutex::new(SessionData {
@@ -104,6 +109,7 @@ impl Session {
 /// Remove the session from the list of open sessions and notify any
 /// waiting processes
 // TODO
+#[cfg_attr(kmiri_program, expect(dead_code, reason = "the bootstrap does not mount the debugger interface"))]
 pub fn close_session(session: &Session, token: &mut CleanLockToken) {
     session.tracer.notify(token);
     session.tracee.notify(token);
@@ -115,6 +121,7 @@ pub fn close_session(session: &Session, token: &mut CleanLockToken) {
 /// session will *actually* be closed. This is partly to ensure ENOSRCH is
 /// returned rather than ENODEV (which occurs when there's no session - should
 /// never really happen).
+#[cfg_attr(kmiri_program, expect(dead_code, reason = "the bootstrap does not mount the debugger interface"))]
 pub fn close_tracee(session: &Session, token: &mut CleanLockToken) {
     session.tracer.notify(token);
 
@@ -165,6 +172,7 @@ pub(crate) struct Breakpoint {
 ///
 /// Note: Don't call while holding any locks or allocated data, this will
 /// switch contexts and may in fact just never terminate.
+#[cfg_attr(kmiri_program, expect(dead_code, reason = "the bootstrap does not mount the debugger interface"))]
 pub fn wait(session: Arc<Session>, token: &mut CleanLockToken) -> Result<()> {
     loop {
         // Lock the data, to make sure we're reading the final value before going
